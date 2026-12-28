@@ -1,0 +1,6 @@
+{
+  "name": "TechVault — Electronics & Reseller Platform",
+  "description": "Modern electronics and gadgets storefront with BDT pricing, fast category browsing, pagination, customer account, integrated reseller portal, and admin console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

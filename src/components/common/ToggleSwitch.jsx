@@ -1,0 +1,40 @@
+export default function ToggleSwitch({
+  checked,
+  onChange,
+  label,
+  disabled = false,
+  size = 'md',
+}) {
+  const isSm = size === 'sm';
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={Boolean(checked)}
+      aria-label={label}
+      disabled={disabled}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (!disabled) onChange(!checked);
+      }}
+      className={`relative inline-flex items-center shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/60 disabled:opacity-45 disabled:cursor-not-allowed ${
+        isSm ? 'h-5 w-9' : 'h-6 w-11'
+      } ${
+        checked
+          ? 'bg-emerald-500 dark:bg-emerald-500'
+          : 'bg-slate-300 dark:bg-slate-700'
+      }`}
+    >
+      <span
+        aria-hidden="true"
+        className={`pointer-events-none inline-block transform rounded-full bg-white shadow-sm ring-0 transition-transform duration-200 ${
+          isSm ? 'h-4 w-4' : 'h-5 w-5'
+        } ${
+          checked
+            ? isSm ? 'translate-x-4' : 'translate-x-5'
+            : 'translate-x-0'
+        }`}
+      />
+    </button>
+  );
+}
