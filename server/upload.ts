@@ -16,6 +16,8 @@ export interface UploadedImageResult {
   url: string;
   provider: 'cloudinary' | 'supabase';
   publicId: string;
+  storagePath?: string;
+  expiresIn?: number;
   mimeType: string;
   size: number;
   width?: number;
@@ -175,10 +177,99 @@ export async function handleAdminImageUpload(
 }
 
 const PROFILE_BUCKET = 'profile-media';
+export const PROFILE_SIGNED_URL_TTL_SECONDS = 3600; // 1 hour
+
+const PROFILE_MEDIA_PATH_RE = /^[0-9a-f-]{8,}\/(?:avatar|cover)\/[A-Za-z0-9._-]+$/i;
+
+export function isValidProfileMediaPath(storagePath?: string | null): storagePath is string {
+  if (!storagePath || typeof storagePath !== 'string') return false;
+  const trimmed = storagePath.trim();
+  if (!trimmed || trimmed.includes('..') || trimmed.startsWith('/')) return false;
+  return PROFILE_MEDIA_PATH_RE.test(trimmed);
+}
+
+/**
+ * Generates a short-lived signed URL for an object in the private profile-media bucket
+ * using the caller's authenticated Supabase client (enforced by Storage RLS).
+ */
+export async function createProfileMediaSignedUrl(
+  client: SupabaseClient,
+  storagePath?: string | null,
+  expiresInSec: number = PROFILE_SIGNED_URL_TTL_SECONDS
+): Promise<string> {
+  if (!isValidProfileMediaPath(storagePath)) return '';
+  try {
+    const { data, error } = await client.storage
+      .from(PROFILE_BUCKET)
+      .createSignedUrl(storagePath.trim(), expiresInSec);
+    if (error || !data?.signedUrl) return '';
+    return data.signedUrl;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Resolves profile avatar & cover URLs from permanent storage paths (signed on read)
+ * or permanent external/Cloudinary URLs. Never returns raw private paths or broken
+ * unsigned public URLs for the private profile-media bucket.
+ */
+export async function resolveProfileMediaUrls(
+  client: SupabaseClient,
+  row: Record<string, unknown> | null | undefined,
+  expiresInSec: number = PROFILE_SIGNED_URL_TTL_SECONDS
+): Promise<{ avatarUrl: string; coverUrl: string; avatarPath: string; coverPath: string }> {
+  const avatarPath = isValidProfileMediaPath(row?.avatar_path as string | undefined)
+    ? String(row!.avatar_path).trim()
+    : '';
+  const coverPath = isValidProfileMediaPath(row?.cover_path as string | undefined)
+    ? String(row!.cover_path).trim()
+    : '';
+
+  const legacyAvatarUrl = extractProfileMediaPathFromLegacyUrl(String(row?.avatar_url || ''));
+  const legacyCoverUrl = extractProfileMediaPathFromLegacyUrl(String(row?.cover_url || ''));
+
+  const effectiveAvatarPath = avatarPath || legacyAvatarUrl;
+  const effectiveCoverPath = coverPath || legacyCoverUrl;
+
+  const [signedAvatar, signedCover] = await Promise.all([
+    effectiveAvatarPath ? createProfileMediaSignedUrl(client, effectiveAvatarPath, expiresInSec) : Promise.resolve(''),
+    effectiveCoverPath ? createProfileMediaSignedUrl(client, effectiveCoverPath, expiresInSec) : Promise.resolve(''),
+  ]);
+
+  const rawAvatarUrl = String(row?.avatar_url || '');
+  const rawCoverUrl = String(row?.cover_url || '');
+
+  const isLegacyPrivateAvatar = rawAvatarUrl.includes(`/storage/v1/object/public/${PROFILE_BUCKET}/`);
+  const isLegacyPrivateCover = rawCoverUrl.includes(`/storage/v1/object/public/${PROFILE_BUCKET}/`);
+
+  return {
+    avatarUrl: effectiveAvatarPath ? signedAvatar : isLegacyPrivateAvatar ? '' : rawAvatarUrl,
+    coverUrl: effectiveCoverPath ? signedCover : isLegacyPrivateCover ? '' : rawCoverUrl,
+    avatarPath: effectiveAvatarPath,
+    coverPath: effectiveCoverPath,
+  };
+}
+
+function extractProfileMediaPathFromLegacyUrl(currentUrl?: string): string {
+  if (!currentUrl) return '';
+  for (const marker of [
+    `/storage/v1/object/public/${PROFILE_BUCKET}/`,
+    `/storage/v1/object/sign/${PROFILE_BUCKET}/`,
+  ]) {
+    const idx = currentUrl.indexOf(marker);
+    if (idx !== -1) {
+      const candidate = decodeURIComponent(currentUrl.slice(idx + marker.length).split('?')[0]);
+      if (isValidProfileMediaPath(candidate)) return candidate;
+    }
+  }
+  return '';
+}
 
 /**
  * Validates and uploads an authenticated user's own profile photo or cover photo
- * (Cloudinary when configured, else owner-scoped Supabase Storage profile-media bucket).
+ * (Cloudinary when configured, else private owner-scoped Supabase Storage profile-media bucket
+ * returning permanent storagePath + fresh signed URL).
  */
 export async function handleProfileImageUpload(
   client: SupabaseClient,
@@ -214,18 +305,43 @@ export async function handleProfileImageUpload(
     );
   }
 
-  const { data: publicUrlData } = client.storage.from(PROFILE_BUCKET).getPublicUrl(storagePath);
+  const signedUrl = await createProfileMediaSignedUrl(client, storagePath, PROFILE_SIGNED_URL_TTL_SECONDS);
+  if (!signedUrl) {
+    // Roll back orphaned object if signed URL generation fails
+    await deleteProfileImageByPath(client, userId, storagePath);
+    throw new Error('Uploaded image could not be signed for private display.');
+  }
+
   return {
-    url: publicUrlData.publicUrl,
+    url: signedUrl,
     provider: 'supabase',
     publicId: storagePath,
+    storagePath,
+    expiresIn: PROFILE_SIGNED_URL_TTL_SECONDS,
     mimeType: declaredMime,
     size: buffer.length,
   };
 }
 
 /**
- * Best-effort delete for user profile media stored in Supabase profile-media bucket.
+ * Best-effort delete for user profile media stored by exact owner-scoped storage path.
+ */
+export async function deleteProfileImageByPath(
+  client: SupabaseClient,
+  userId: string,
+  storagePath?: string | null
+): Promise<void> {
+  if (!userId || !isValidProfileMediaPath(storagePath)) return;
+  if (!storagePath.startsWith(`${userId}/`)) return;
+  try {
+    await client.storage.from(PROFILE_BUCKET).remove([storagePath.trim()]);
+  } catch {
+    // Non-blocking storage cleanup
+  }
+}
+
+/**
+ * Best-effort delete for legacy profile media URLs stored in Supabase profile-media bucket.
  */
 export async function deleteProfileImageFromUrl(
   client: SupabaseClient,
@@ -233,16 +349,9 @@ export async function deleteProfileImageFromUrl(
   currentUrl?: string
 ): Promise<void> {
   if (!currentUrl || !userId) return;
-  try {
-    const marker = `/storage/v1/object/public/${PROFILE_BUCKET}/`;
-    const idx = currentUrl.indexOf(marker);
-    if (idx === -1) return;
-    const relPath = decodeURIComponent(currentUrl.slice(idx + marker.length).split('?')[0]);
-    if (!relPath.startsWith(`${userId}/`)) return;
-    await client.storage.from(PROFILE_BUCKET).remove([relPath]);
-  } catch {
-    // Non-blocking storage cleanup
-  }
+  const relPath = extractProfileMediaPathFromLegacyUrl(currentUrl);
+  if (!relPath) return;
+  await deleteProfileImageByPath(client, userId, relPath);
 }
 
 /**

@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { CheckCircle2 } from 'lucide-react';
 import { useStore } from '../context/StoreContext.jsx';
 import { useLanguage } from '../context/LanguageContext.jsx';
@@ -12,6 +12,7 @@ export function LoginPage() {
   const { login, user, authLoading, authError } = useStore();
   const { t, isBn } = useLanguage();
   const navigate = useNavigate();
+  const location = useLocation();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -25,6 +26,18 @@ export function LoginPage() {
           : 'Unable to verify your account profile.'
       );
       return false;
+    }
+
+    const rawFrom = location.state?.from;
+    if (
+      typeof rawFrom === 'string' &&
+      rawFrom.startsWith('/') &&
+      !rawFrom.startsWith('//') &&
+      rawFrom !== '/login' &&
+      rawFrom !== '/register'
+    ) {
+      navigate(rawFrom, { replace: true });
+      return true;
     }
 
     const role = signedInUser.role;

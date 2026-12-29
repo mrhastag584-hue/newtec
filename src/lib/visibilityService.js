@@ -225,22 +225,58 @@ export const visibilityService = {
     return normalized;
   },
 
+  sortByOrder(list = []) {
+    return [...(Array.isArray(list) ? list : [])].sort(
+      (a, b) => (Number(a?.displayOrder) || 999) - (Number(b?.displayOrder) || 999)
+    );
+  },
+
+  mergeHomepageSections(remoteList) {
+    if (!Array.isArray(remoteList) || remoteList.length === 0) {
+      return DEFAULT_HOMEPAGE_SECTIONS.map(normalizeSection).sort((a, b) => a.displayOrder - b.displayOrder);
+    }
+    const map = new Map(remoteList.filter((s) => s && s.id).map((s) => [s.id, s]));
+    const merged = DEFAULT_HOMEPAGE_SECTIONS.map((def, idx) => {
+      const existing = map.get(def.id);
+      if (!existing) return normalizeSection(def, idx);
+      return normalizeSection(
+        {
+          ...def,
+          isActive: existing.isActive !== false,
+          displayOrder: Number.isFinite(Number(existing.displayOrder))
+            ? Number(existing.displayOrder)
+            : def.displayOrder,
+          customTitle: typeof existing.customTitle === 'string' ? existing.customTitle : '',
+          customTitleBn: typeof existing.customTitleBn === 'string' ? existing.customTitleBn : '',
+        },
+        idx
+      );
+    });
+    return merged.sort((a, b) => a.displayOrder - b.displayOrder);
+  },
+
+  toPersistedHomepageSections(list = []) {
+    return this.mergeHomepageSections(list).map((sec, idx) => ({
+      id: sec.id,
+      isActive: sec.isActive !== false,
+      displayOrder: Number.isFinite(Number(sec.displayOrder)) && Number(sec.displayOrder) >= 1
+        ? Math.floor(Number(sec.displayOrder))
+        : idx + 1,
+      customTitle: typeof sec.customTitle === 'string' ? sec.customTitle.trim() : '',
+      customTitleBn: typeof sec.customTitleBn === 'string' ? sec.customTitleBn.trim() : '',
+    }));
+  },
+
   loadSections() {
     const saved = readStorage(SECTIONS_KEY, null);
     if (Array.isArray(saved) && saved.length > 0) {
-      // Merge in any newly added default sections without losing saved toggles/order
-      const map = new Map(saved.map((s) => [s.id, s]));
-      const merged = DEFAULT_HOMEPAGE_SECTIONS.map((def, idx) => {
-        const existing = map.get(def.id);
-        return existing ? normalizeSection({ ...def, ...existing }, idx) : normalizeSection(def, idx);
-      });
-      return merged.sort((a, b) => a.displayOrder - b.displayOrder);
+      return this.mergeHomepageSections(saved);
     }
     return DEFAULT_HOMEPAGE_SECTIONS.map(normalizeSection);
   },
 
   saveSections(list) {
-    const normalized = list.map(normalizeSection).sort((a, b) => a.displayOrder - b.displayOrder);
+    const normalized = this.mergeHomepageSections(list);
     writeStorage(SECTIONS_KEY, normalized);
     return normalized;
   },

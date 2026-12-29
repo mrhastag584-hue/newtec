@@ -8,11 +8,13 @@ import {
   categoryPatchSchema,
   couponSchema,
   formatZodError,
+  homepageSectionsSettingSchema,
   imageUploadSchema,
   inventoryAdjustSchema,
   inventoryConfigSchema,
   partialReturnSchema,
   productImageAttachSchema,
+  productPatchSchema,
   productUpsertSchema,
   resellerProductAssignSchema,
   updateOrderTrackingSchema,
@@ -32,7 +34,7 @@ import {
 } from '../mappers.ts';
 import { isPermissionDeniedError, isSchemaMissingError } from '../supabase.ts';
 import { logAdminAction } from '../audit.ts';
-import { deleteStoredImage, handleAdminImageUpload } from '../upload.ts';
+import { deleteStoredImage, handleAdminImageUpload, resolveProfileMediaUrls } from '../upload.ts';
 
 export const adminRouter = Router();
 
@@ -220,7 +222,7 @@ adminRouter.get('/products', async (req, res) => {
   const total = count ?? (data || []).length;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const products = (data || []).map((row) => {
-    const mapped = mapProductRow(row);
+    const mapped = mapProductRow(row, { includeResellerPrice: true });
     const images = Array.isArray(row.product_images)
       ? [...row.product_images].sort((a, b) => Number(a.display_order || 0) - Number(b.display_order || 0))
       : [];
@@ -334,42 +336,84 @@ adminRouter.post('/products', async (req, res) => {
     data.id
   );
 
-  return res.status(201).json({ ok: true, product: mapProductRow(data) });
+  return res.status(201).json({ ok: true, product: mapProductRow(data, { includeResellerPrice: true }) });
 });
 
 adminRouter.patch('/products/:id', async (req, res) => {
   const id = String(req.params.id || '').trim();
-  const body = req.body || {};
-  const patch: Record<string, unknown> = {};
-  if (typeof body.name === 'string') patch.name = body.name.trim();
-  if (body.price !== undefined) patch.price = Math.max(0, Number(body.price));
-  if (body.originalPrice !== undefined) patch.original_price = Math.max(0, Number(body.originalPrice));
-  if (body.resellerPrice !== undefined) patch.reseller_price = Math.max(0, Number(body.resellerPrice));
-  if (body.isActive !== undefined) patch.is_active = Boolean(body.isActive);
-  if (typeof body.category === 'string') patch.category_slug = body.category;
-  if (typeof body.brand === 'string') {
-    patch.brand_name = body.brand;
-    patch.brand_id = body.brand.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  if (!id) return res.status(400).json({ ok: false, error: 'Product ID is required.' });
+
+  const parsed = productPatchSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ ok: false, error: formatZodError(parsed.error) });
   }
-  if (typeof body.badge === 'string') patch.badge = body.badge;
-  if (typeof body.description === 'string') patch.description = body.description;
-  if (typeof body.image === 'string') patch.image_url = body.image;
-  if (body.featured !== undefined) patch.is_featured = Boolean(body.featured);
-  if (body.trending !== undefined) patch.is_trending = Boolean(body.trending);
-  if (body.newArrival !== undefined) patch.is_new_arrival = Boolean(body.newArrival);
-  if (body.bestSelling !== undefined) patch.is_best_selling = Boolean(body.bestSelling);
-  if (body.flashSale !== undefined) patch.is_flash_sale = Boolean(body.flashSale);
+  const p = parsed.data;
+
+  const { data: existing, error: fetchErr } = await req.auth!.client
+    .from('products')
+    .select('*')
+    .eq('id', id)
+    .maybeSingle();
+  if (fetchErr) {
+    return res.status(isSchemaMissingError(fetchErr) ? 503 : 500).json({ ok: false, error: 'Failed to load product.' });
+  }
+  if (!existing) {
+    return res.status(404).json({ ok: false, error: 'Product not found.' });
+  }
+
+  const patch: Record<string, unknown> = {};
+  if (p.name !== undefined) patch.name = p.name;
+  if (p.slug !== undefined) {
+    const safeSlug = p.slug.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    if (!safeSlug) return res.status(400).json({ ok: false, error: 'Invalid product slug.' });
+    patch.slug = safeSlug;
+  }
+  if (p.sku !== undefined) patch.sku = p.sku;
+  if (p.price !== undefined) patch.price = p.price;
+  if (p.originalPrice !== undefined) patch.original_price = p.originalPrice;
+  if (p.resellerPrice !== undefined) patch.reseller_price = p.resellerPrice;
+  if (p.isActive !== undefined) patch.is_active = p.isActive;
+  if (p.productStatus !== undefined) patch.product_status = p.productStatus;
+  if (p.category !== undefined) patch.category_slug = p.category;
+  if (p.subcategory !== undefined) patch.subcategory = p.subcategory;
+  if (p.brand !== undefined) {
+    patch.brand_name = p.brand;
+    patch.brand_id = p.brand.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  }
+  if (p.badge !== undefined) patch.badge = p.badge;
+  if (p.visualType !== undefined) patch.visual_type = p.visualType;
+  if (p.description !== undefined) patch.description = p.description;
+  if (p.image !== undefined) patch.image_url = p.image;
+  if (p.colors !== undefined) patch.colors = p.colors;
+  if (p.storage !== undefined) patch.storage_options = p.storage;
+  if (p.specifications !== undefined) patch.specifications = p.specifications;
+  if (p.featured !== undefined) patch.is_featured = p.featured;
+  if (p.trending !== undefined) patch.is_trending = p.trending;
+  if (p.newArrival !== undefined) patch.is_new_arrival = p.newArrival;
+  if (p.bestSelling !== undefined) patch.is_best_selling = p.bestSelling;
+  if (p.flashSale !== undefined) patch.is_flash_sale = p.flashSale;
+  if (p.onlineExclusive !== undefined) patch.online_exclusive = p.onlineExclusive;
+  if (p.preOrder !== undefined) patch.is_preorder = p.preOrder;
+
+  if (p.price !== undefined || p.originalPrice !== undefined) {
+    const nextPrice = p.price !== undefined ? p.price : Number(existing.price || 0);
+    const nextOriginalPrice =
+      p.originalPrice !== undefined ? p.originalPrice : Number(existing.original_price ?? nextPrice);
+    patch.discount_percent =
+      nextOriginalPrice > nextPrice
+        ? Math.round(((nextOriginalPrice - nextPrice) / nextOriginalPrice) * 100)
+        : 0;
+  }
 
   // Route stock changes through audited adjust_inventory_atomic RPC so variant
   // synchronization and inventory_transactions history are never bypassed.
-  const hasStockEdit = body.stock !== undefined;
+  const hasStockEdit = p.stock !== undefined;
   if (hasStockEdit) {
-    const qty = Math.max(0, Math.floor(Number(body.stock)));
-    const reason = String(body.stockReason || 'Updated via product editor').trim().slice(0, 300);
+    const reason = (p.stockReason || 'Updated via product editor').trim().slice(0, 300);
     const { error: stockErr } = await req.auth!.client.rpc('adjust_inventory_atomic', {
       p_product_id: id,
       p_variant_id: null,
-      p_new_stock: qty,
+      p_new_stock: p.stock,
       p_reason: reason,
     });
     if (stockErr) {
@@ -377,15 +421,15 @@ adminRouter.patch('/products/:id', async (req, res) => {
     }
   }
 
-  let data;
+  let data = existing;
   if (Object.keys(patch).length > 0) {
     const updateRes = await req.auth!.client.from('products').update(patch).eq('id', id).select('*').single();
     if (updateRes.error) return res.status(400).json({ ok: false, error: updateRes.error.message });
     data = updateRes.data;
-  } else {
-    const fetchRes = await req.auth!.client.from('products').select('*').eq('id', id).single();
-    if (fetchRes.error) return res.status(404).json({ ok: false, error: fetchRes.error.message });
-    data = fetchRes.data;
+  } else if (hasStockEdit) {
+    const refetchRes = await req.auth!.client.from('products').select('*').eq('id', id).single();
+    if (refetchRes.error) return res.status(404).json({ ok: false, error: refetchRes.error.message });
+    data = refetchRes.data;
   }
 
   const changedFields = [...Object.keys(patch), ...(hasStockEdit ? ['stock_quantity'] : [])];
@@ -393,13 +437,13 @@ adminRouter.patch('/products/:id', async (req, res) => {
     req,
     'update_product',
     data.name,
-    `Updated product "${data.name}" fields: ${changedFields.join(', ')}`,
+    `Updated product "${data.name}" fields: ${changedFields.join(', ') || 'none'}`,
     { productId: id, changedFields, price: data.price, stock: data.stock_quantity },
     'product',
     id
   );
 
-  return res.json({ ok: true, product: mapProductRow(data) });
+  return res.json({ ok: true, product: mapProductRow(data, { includeResellerPrice: true }) });
 });
 
 // ---- INVENTORY MANAGEMENT (Authoritative Stock, Variants, Reserved Units & Audit Ledger) ----
@@ -947,7 +991,12 @@ adminRouter.patch('/categories/:slug', async (req, res) => {
     .select('*')
     .single();
 
-  if (error) return res.status(400).json({ ok: false, error: error.message });
+  if (error) {
+    return res.status(error.code === 'PGRST116' ? 404 : 400).json({
+      ok: false,
+      error: error.code === 'PGRST116' ? 'Category not found.' : error.message,
+    });
+  }
 
   await logAdminAction(
     req,
@@ -984,6 +1033,10 @@ adminRouter.patch('/brands/:id', async (req, res) => {
   if (parsed.data.isActive !== undefined) patch.is_active = parsed.data.isActive;
   if (parsed.data.displayOrder !== undefined) patch.display_order = parsed.data.displayOrder;
 
+  if (Object.keys(patch).length === 0) {
+    return res.status(400).json({ ok: false, error: 'No valid brand fields provided to update.' });
+  }
+
   const { data, error } = await req.auth!.client
     .from('brands')
     .update(patch)
@@ -991,7 +1044,19 @@ adminRouter.patch('/brands/:id', async (req, res) => {
     .select('*')
     .single();
 
-  if (error) return res.status(400).json({ ok: false, error: error.message });
+  if (error) {
+    if (error.code === 'PGRST116') {
+      return res.status(404).json({ ok: false, error: 'Brand not found.' });
+    }
+    if (isPermissionDeniedError(error)) {
+      return res.status(403).json({
+        ok: false,
+        error:
+          'Permission denied for table brands. Grant UPDATE on public.brands to the authenticated role while keeping the admin-only RLS policy enabled.',
+      });
+    }
+    return res.status(400).json({ ok: false, error: error.message });
+  }
 
   await logAdminAction(
     req,
@@ -1015,46 +1080,20 @@ adminRouter.get('/orders', async (req, res) => {
     .limit(500);
 
   if (error) {
-    // TEMPORARY safe diagnostic (admin-only, runs strictly after failure; no tokens/PII)
-    const [ordersCheck, itemsCheck, eventsCheck] = await Promise.all([
-      req.auth!.client.from('orders').select('id').limit(1),
-      req.auth!.client.from('order_items').select('id').limit(1),
-      req.auth!.client.from('order_tracking_events').select('id').limit(1),
-    ]);
-    const pickErr = (err: { code?: string; message?: string; details?: string; hint?: string } | null) =>
-      err
-        ? {
-            ok: false,
-            code: err.code || null,
-            message: err.message || null,
-            details: err.details || null,
-            hint: err.hint || null,
-          }
-        : { ok: true };
-
-    const diagnostic = {
-      combinedError: {
-        code: error.code || null,
-        message: error.message || null,
-        details: error.details || null,
-        hint: error.hint || null,
-      },
-      tableChecks: {
-        orders: pickErr(ordersCheck.error),
-        order_items: pickErr(itemsCheck.error),
-        order_tracking_events: pickErr(eventsCheck.error),
-      },
-    };
-
-    console.error('[TechVault Admin Orders] Failed to load orders:', diagnostic);
+    console.error('[TechVault Admin Orders] Failed to load orders:', {
+      code: error.code || null,
+      message: error.message || null,
+    });
     return res.status(isSchemaMissingError(error) ? 503 : 500).json({
       ok: false,
       schemaReady: !isSchemaMissingError(error),
       error: isSchemaMissingError(error) ? 'Database schema not migrated yet.' : 'Failed to load orders.',
-      diagnostic,
     });
   }
-  return res.json({ ok: true, orders: (data || []).map(mapOrderRow) });
+  return res.json({
+    ok: true,
+    orders: (data || []).map((row) => mapOrderRow(row, { includeResellerFinancials: true })),
+  });
 });
 
 adminRouter.patch('/orders/:id', async (req, res) => {
@@ -1116,6 +1155,29 @@ adminRouter.post('/orders/:id/restore-inventory', async (req, res) => {
   const dbId = await resolveOrderDbId(req.auth!.client, orderIdOrNumber);
   if (!dbId) return res.status(404).json({ ok: false, error: 'Order not found.' });
 
+  const { data: orderRow, error: orderErr } = await req.auth!.client
+    .from('orders')
+    .select('id, order_status, inventory_restored_at')
+    .eq('id', dbId)
+    .maybeSingle();
+
+  if (orderErr || !orderRow) {
+    return res.status(404).json({ ok: false, error: 'Order not found.' });
+  }
+  if (orderRow.order_status === 'Failed Delivery') {
+    return res.status(400).json({
+      ok: false,
+      error:
+        'Stock cannot be automatically restored for Failed Delivery orders. Confirm the parcel physically returned to the warehouse, mark the order as Returned, and then restore stock.',
+    });
+  }
+  if (orderRow.inventory_restored_at) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Inventory has already been restored for this order.',
+    });
+  }
+
   const reason = String(req.body?.reason || '').trim().slice(0, 300);
   const { data, error } = await req.auth!.client.rpc('restore_order_inventory_atomic', {
     p_order_id: dbId,
@@ -1155,14 +1217,20 @@ adminRouter.post('/orders/:id/return', async (req, res) => {
 });
 
 // ---- CUSTOMERS & USERS (Secure Backend Partial Case-Insensitive Search) ----
-async function queryCustomers(req: import('express').Request, res: import('express').Response) {
+async function runCustomerQuery(
+  req: import('express').Request,
+  includePathColumns: boolean
+) {
   const q = sanitizeSearch(req.query.q);
   const status = String(req.query.status || 'all').trim();
   const limit = Math.min(Math.max(1, Number(req.query.limit) || 100), 200);
+  const cols = includePathColumns
+    ? 'id, email, full_name, phone, city, address, avatar_url, cover_url, avatar_path, cover_path, role, account_status, created_at'
+    : 'id, email, full_name, phone, city, address, avatar_url, cover_url, role, account_status, created_at';
 
   let query = req.auth!.client
     .from('profiles')
-    .select('id, email, full_name, phone, city, address, avatar_url, cover_url, role, account_status, created_at')
+    .select(cols)
     .order('created_at', { ascending: false })
     .limit(limit);
 
@@ -1178,15 +1246,32 @@ async function queryCustomers(req: import('express').Request, res: import('expre
   if (q) {
     query = query.or(`full_name.ilike.%${q}%,city.ilike.%${q}%,phone.ilike.%${q}%,email.ilike.%${q}%`);
   }
+  return query;
+}
 
-  const { data, error } = await query;
+async function queryCustomers(req: import('express').Request, res: import('express').Response) {
+  let result = await runCustomerQuery(req, true);
+  if (result.error && (result.error.code === '42703' || /avatar_path|cover_path/i.test(result.error.message || ''))) {
+    result = await runCustomerQuery(req, false);
+  }
+  const { data, error } = result;
   if (error) {
     return res.status(isSchemaMissingError(error) ? 503 : 500).json({
       ok: false,
       error: isSchemaMissingError(error) ? 'Database schema not migrated yet.' : 'Failed to search customers.',
     });
   }
-  return res.json({ ok: true, users: data || [], customers: data || [] });
+  const rows = await Promise.all(
+    (data || []).map(async (row) => {
+      const media = await resolveProfileMediaUrls(req.auth!.client, row as unknown as Record<string, unknown>);
+      return {
+        ...(row as unknown as Record<string, unknown>),
+        avatar_url: media.avatarUrl,
+        cover_url: media.coverUrl,
+      };
+    })
+  );
+  return res.json({ ok: true, users: rows, customers: rows });
 }
 
 adminRouter.get('/users', queryCustomers);
@@ -1244,17 +1329,27 @@ adminRouter.get('/resellers', async (req, res) => {
   const q = sanitizeSearch(req.query.q);
   const status = String(req.query.status || 'all').trim();
 
-  let query = req.auth!.client
-    .from('reseller_profiles')
-    .select('*, profiles(email, full_name, phone, city, avatar_url)')
-    .order('created_at', { ascending: false })
-    .limit(200);
+  const buildResellerQuery = (includePathCol: boolean) => {
+    let query = req.auth!.client
+      .from('reseller_profiles')
+      .select(
+        includePathCol
+          ? '*, profiles(email, full_name, phone, city, avatar_url, avatar_path)'
+          : '*, profiles(email, full_name, phone, city, avatar_url)'
+      )
+      .order('created_at', { ascending: false })
+      .limit(200);
+    if (status && status !== 'all') {
+      query = query.eq('reseller_status', status);
+    }
+    return query;
+  };
 
-  if (status && status !== 'all') {
-    query = query.eq('reseller_status', status);
+  let result = await buildResellerQuery(true);
+  if (result.error && (result.error.code === '42703' || /avatar_path/i.test(result.error.message || ''))) {
+    result = await buildResellerQuery(false);
   }
-
-  const { data, error } = await query;
+  const { data, error } = result;
   if (error) {
     return res.status(isSchemaMissingError(error) ? 503 : 500).json({
       ok: false,
@@ -1282,7 +1377,16 @@ adminRouter.get('/resellers', async (req, res) => {
     });
   }
 
-  return res.json({ ok: true, resellers: rows });
+  const hydratedRows = await Promise.all(
+    rows.map(async (r) => {
+      const p = r.profiles as Record<string, unknown> | null | undefined;
+      if (!p) return r;
+      const media = await resolveProfileMediaUrls(req.auth!.client, p);
+      return { ...r, profiles: { ...p, avatar_url: media.avatarUrl } };
+    })
+  );
+
+  return res.json({ ok: true, resellers: hydratedRows });
 });
 
 adminRouter.patch('/resellers/:id', async (req, res) => {
@@ -2567,12 +2671,31 @@ adminRouter.put('/settings/:key', async (req, res) => {
   if (!key || !/^[a-z0-9_]{2,60}$/i.test(key)) {
     return res.status(400).json({ ok: false, error: 'Invalid setting key.' });
   }
+  let settingValue: unknown = req.body?.value ?? {};
+  let isPublic = Boolean(req.body?.isPublic ?? true);
+
+  if (key === 'homepage_sections') {
+    const parsedSections = homepageSectionsSettingSchema.safeParse(req.body?.value);
+    if (!parsedSections.success) {
+      return res.status(400).json({ ok: false, error: formatZodError(parsedSections.error) });
+    }
+    const seenIds = new Set<string>();
+    const deduped = parsedSections.data.filter((sec) => {
+      if (seenIds.has(sec.id)) return false;
+      seenIds.add(sec.id);
+      return true;
+    });
+    settingValue = deduped.sort((a, b) => a.displayOrder - b.displayOrder);
+    isPublic = true;
+  }
+
   const { data, error } = await req.auth!.client
     .from('site_settings')
     .upsert({
       key,
-      value: req.body?.value ?? {},
-      is_public: Boolean(req.body?.isPublic ?? true),
+      value: settingValue,
+      is_public: isPublic,
+      updated_at: new Date().toISOString(),
     })
     .select('*')
     .single();

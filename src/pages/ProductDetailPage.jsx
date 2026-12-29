@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext.jsx';
 import { useLanguage } from '../context/LanguageContext.jsx';
+import { apiClient } from '../lib/apiClient.js';
 import { productService } from '../lib/productService.js';
 import { formatBDT, getColorHex } from '../lib/utils.js';
 import ProductVisual from '../components/common/ProductVisual.jsx';
@@ -31,6 +32,7 @@ export default function ProductDetailPage() {
     recordRecentView,
     recentIds,
     addToResellerDraft,
+    backendReady,
     user,
   } = useStore();
   const { t, catName, isBn } = useLanguage();
@@ -42,6 +44,13 @@ export default function ProductDetailPage() {
   const [quantity, setQuantity] = useState(1);
   const [galleryIdx, setGalleryIdx] = useState(0);
   const [activeTab, setActiveTab] = useState('specs');
+  const [authorizedResellerPrice, setAuthorizedResellerPrice] = useState(null);
+
+  const isActiveReseller =
+    user?.role === 'reseller' &&
+    (user?.resellerStatus === 'Active' || user?.resellerStatus === 'Verified');
+  const isAdmin = user?.role === 'admin';
+  const canViewResellerPricing = isActiveReseller || isAdmin;
 
   useEffect(() => {
     if (product) {
@@ -53,6 +62,67 @@ export default function ProductDetailPage() {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   }, [product?.id, recordRecentView]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setAuthorizedResellerPrice(null);
+    if (!product?.id || !canViewResellerPricing) return undefined;
+
+    if (
+      product.resellerPrice !== undefined &&
+      product.resellerPrice !== null &&
+      Number.isFinite(Number(product.resellerPrice)) &&
+      Number(product.resellerPrice) >= 0
+    ) {
+      setAuthorizedResellerPrice(Number(product.resellerPrice));
+    }
+
+    if (isActiveReseller && backendReady) {
+      apiClient
+        .get('/api/reseller/products')
+        .then((res) => {
+          if (cancelled || !res?.ok || !Array.isArray(res.products)) return;
+          const assigned = res.products.find((item) => item.id === product.id);
+          if (
+            assigned &&
+            assigned.resellerPrice !== undefined &&
+            assigned.resellerPrice !== null &&
+            Number.isFinite(Number(assigned.resellerPrice))
+          ) {
+            setAuthorizedResellerPrice(Number(assigned.resellerPrice));
+          } else {
+            setAuthorizedResellerPrice(null);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setAuthorizedResellerPrice(null);
+        });
+    } else if (
+      isAdmin &&
+      backendReady &&
+      !(product.resellerPrice !== undefined && product.resellerPrice !== null && Number.isFinite(Number(product.resellerPrice)))
+    ) {
+      apiClient
+        .get(`/api/admin/products?pageSize=1&search=${encodeURIComponent(product.sku || product.name)}`)
+        .then((res) => {
+          if (cancelled || !res?.ok || !Array.isArray(res.products)) return;
+          const matched = res.products.find((item) => item.id === product.id);
+          if (
+            matched &&
+            matched.resellerPrice !== undefined &&
+            matched.resellerPrice !== null &&
+            Number.isFinite(Number(matched.resellerPrice))
+          ) {
+            setAuthorizedResellerPrice(Number(matched.resellerPrice));
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [product?.id, product?.resellerPrice, product?.sku, product?.name, canViewResellerPricing, isActiveReseller, isAdmin, backendReady]);
 
   if (!product) {
     return (
@@ -75,8 +145,22 @@ export default function ProductDetailPage() {
     .filter(Boolean)
     .slice(0, 4);
 
-  const galleryItems = product.gallery?.length
-    ? product.gallery
+  const rawGallery = Array.isArray(product.gallery) ? product.gallery : [];
+  const normalizedGallery = rawGallery
+    .map((item, idx) => {
+      if (typeof item === 'string') {
+        return { type: 'photo', src: item, label: `Image ${idx + 1}` };
+      }
+      const src = item?.src || item?.url || item?.image_url || '';
+      return {
+        type: item?.type || (src ? 'photo' : 'vector'),
+        src,
+        label: item?.label || item?.altText || item?.alt_text || `View ${idx + 1}`,
+      };
+    })
+    .filter((item) => item.type === 'vector' || Boolean(item.src));
+  const galleryItems = normalizedGallery.length
+    ? normalizedGallery
     : [{ type: product.image ? 'photo' : 'vector', src: product.image, label: 'Main View' }];
   const activeMedia = galleryItems[galleryIdx] || galleryItems[0];
 
@@ -201,31 +285,35 @@ export default function ProductDetailPage() {
             )}
           </div>
 
-          {/* Reseller Preview Row (for transparency / reseller system) */}
-          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#0a111f] border border-slate-200 dark:border-slate-800 text-xs">
-            <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
-              <Store className="w-4 h-4 text-[#0b63ce] dark:text-sky-400 shrink-0" />
-              <span>
-                {t('pdp.resellerPrice')}{' '}
-                <strong className="font-mono font-tabular text-slate-900 dark:text-slate-100">
-                  {formatBDT(product.resellerPrice)}
-                </strong>
-                <span className="text-emerald-700 dark:text-emerald-400 font-semibold ml-1.5 font-tabular">
-                  ({t('pdp.estProfit')} {formatBDT(product.price - product.resellerPrice)})
+          {/* Reseller Wholesale Pricing Row — strictly visible to authorized active resellers & admins */}
+          {canViewResellerPricing && authorizedResellerPrice !== null && (
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#0a111f] border border-slate-200 dark:border-slate-800 text-xs">
+              <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                <Store className="w-4 h-4 text-[#0b63ce] dark:text-sky-400 shrink-0" />
+                <span>
+                  {t('pdp.resellerPrice')}{' '}
+                  <strong className="font-mono font-tabular text-slate-900 dark:text-slate-100">
+                    {formatBDT(authorizedResellerPrice)}
+                  </strong>
+                  <span className="text-emerald-700 dark:text-emerald-400 font-semibold ml-1.5 font-tabular">
+                    ({t('pdp.estProfit')} {formatBDT(Math.max(0, product.price - authorizedResellerPrice))})
+                  </span>
                 </span>
-              </span>
+              </div>
+              {isActiveReseller && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    addToResellerDraft({ ...product, resellerPrice: authorizedResellerPrice }, product.price);
+                    navigate('/reseller?tab=orders');
+                  }}
+                  className="text-[#0b63ce] dark:text-sky-400 font-semibold hover:underline whitespace-nowrap shrink-0"
+                >
+                  {t('pdp.addToResellerOrder')}
+                </button>
+              )}
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                addToResellerDraft(product, product.price);
-                navigate('/reseller?tab=orders');
-              }}
-              className="text-[#0b63ce] dark:text-sky-400 font-semibold hover:underline whitespace-nowrap shrink-0"
-            >
-              {user?.role === 'reseller' ? t('pdp.addToResellerOrder') : t('pdp.resellThis')}
-            </button>
-          </div>
+          )}
 
           {/* Color Selector */}
           {product.colors?.length > 0 && (

@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useCallback } from 'react';
+import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { Link, useSearchParams, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -45,6 +45,13 @@ const RESELLER_NAV = [
 
 const CATALOG_PAGE_SIZE = 12;
 
+function makeResellerOrderIdempotencyKey() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `rs-ord-${crypto.randomUUID()}`;
+  }
+  return `rs-ord-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export default function ResellerPortal() {
   const {
     products,
@@ -79,6 +86,7 @@ export default function ResellerPortal() {
   const activeTab = rawTab === 'payments' ? 'earnings' : rawTab;
   const [confirmOrderOpen, setConfirmOrderOpen] = useState(false);
   const [submittingOrder, setSubmittingOrder] = useState(false);
+  const orderIdempotencyRef = useRef({ fingerprint: '', key: '' });
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [catalogSearch, setCatalogSearch] = useState('');
@@ -244,14 +252,40 @@ export default function ResellerPortal() {
   };
 
   const confirmPlaceResellerOrder = async () => {
+    const fingerprint = JSON.stringify({
+      userId: user?.id || '',
+      customerName: orderForm.customerName.trim(),
+      phone: orderForm.phone.trim(),
+      address: orderForm.address.trim(),
+      paymentMethod: orderForm.paymentMethod,
+      items: visibleDraft.map((item) => ({
+        id: item.id,
+        variantId: item.variantId || null,
+        variant: item.variant || item.storage?.[0] || 'Standard',
+        quantity: Number(item.quantity || 1),
+        sellingPrice: Number(item.sellingPrice ?? item.price ?? 0),
+      })),
+    });
+
+    if (orderIdempotencyRef.current.fingerprint !== fingerprint || !orderIdempotencyRef.current.key) {
+      orderIdempotencyRef.current = {
+        fingerprint,
+        key: makeResellerOrderIdempotencyKey(),
+      };
+    }
+
     setSubmittingOrder(true);
     try {
-      const created = await submitResellerOrder(orderForm);
+      const created = await submitResellerOrder({
+        ...orderForm,
+        idempotencyKey: orderIdempotencyRef.current.key,
+      });
       if (created) {
+        orderIdempotencyRef.current = { fingerprint: '', key: '' };
         setOrderForm({ customerName: '', phone: '', address: '', paymentMethod: 'Cash on Delivery' });
       }
     } catch {
-      // Error toast is already displayed by StoreContext; keep draft & form intact
+      // Error toast is already displayed by StoreContext; keep draft, form, and idempotencyKey intact
     } finally {
       setSubmittingOrder(false);
       setConfirmOrderOpen(false);

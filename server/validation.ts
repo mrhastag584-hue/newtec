@@ -188,6 +188,45 @@ export const productUpsertSchema = z.object({
   preOrder: z.boolean().optional(),
 });
 
+const safeMediaUrlSchema = z
+  .string()
+  .trim()
+  .max(1000)
+  .refine(
+    (val) => val === '' || val.startsWith('/') || /^https?:\/\//i.test(val),
+    { message: 'Image URL must be an http(s) URL or a relative path.' }
+  );
+
+export const productPatchSchema = z.object({
+  name: z.string().trim().min(2).max(180).optional(),
+  slug: z.string().trim().min(2).max(180).optional(),
+  sku: z.string().trim().min(2).max(80).optional(),
+  brand: z.string().trim().min(1).max(80).optional(),
+  category: z.string().trim().min(1).max(80).optional(),
+  subcategory: z.string().trim().max(100).optional(),
+  description: z.string().trim().max(4000).optional(),
+  price: z.coerce.number().finite().min(0).max(50_000_000).optional(),
+  originalPrice: z.coerce.number().finite().min(0).max(50_000_000).optional(),
+  resellerPrice: z.coerce.number().finite().min(0).max(50_000_000).optional(),
+  stock: z.coerce.number().int().min(0).max(100_000).optional(),
+  stockReason: z.string().trim().max(300).optional(),
+  badge: z.string().trim().max(60).optional(),
+  visualType: z.string().trim().max(40).optional(),
+  image: safeMediaUrlSchema.optional(),
+  colors: z.array(z.string().trim().min(1).max(60)).max(20).optional(),
+  storage: z.array(z.string().trim().min(1).max(60)).max(20).optional(),
+  specifications: z.record(z.string(), z.string()).optional(),
+  isActive: z.boolean().optional(),
+  productStatus: z.enum(['Active', 'Out of Stock', 'Draft', 'Archived']).optional(),
+  featured: z.boolean().optional(),
+  trending: z.boolean().optional(),
+  newArrival: z.boolean().optional(),
+  bestSelling: z.boolean().optional(),
+  flashSale: z.boolean().optional(),
+  onlineExclusive: z.boolean().optional(),
+  preOrder: z.boolean().optional(),
+});
+
 export const categoryPatchSchema = z.object({
   name: z.string().trim().min(1).max(100).optional(),
   description: z.string().trim().max(600).optional(),
@@ -262,6 +301,24 @@ export const bannerUpsertSchema = z.object({
   isActive: z.boolean().optional().default(true),
   displayOrder: z.coerce.number().int().min(0).max(999).optional().default(0),
 });
+
+export const homepageSectionsSettingSchema = z
+  .array(
+    z.object({
+      id: z
+        .string()
+        .trim()
+        .min(2)
+        .max(80)
+        .regex(/^[a-z0-9_]+$/i, 'Invalid section id'),
+      isActive: z.boolean(),
+      displayOrder: z.coerce.number().int().min(1).max(100),
+      customTitle: z.string().trim().max(120).optional().default(''),
+      customTitleBn: z.string().trim().max(160).optional().default(''),
+    })
+  )
+  .min(1)
+  .max(50);
 
 export function formatZodError(error: z.ZodError): string {
   return error.issues

@@ -3,11 +3,28 @@ import { z } from 'zod';
 import { requireAuth } from '../auth.ts';
 import { formatZodError } from '../validation.ts';
 import { isSchemaMissingError } from '../supabase.ts';
-import { deleteProfileImageFromUrl, handleProfileImageUpload } from '../upload.ts';
+import {
+  deleteProfileImageByPath,
+  deleteProfileImageFromUrl,
+  handleProfileImageUpload,
+  resolveProfileMediaUrls,
+} from '../upload.ts';
 
 export const profileRouter = Router();
 
 profileRouter.use(requireAuth);
+
+const PROFILE_SELECT_WITH_PATHS =
+  'id, email, full_name, phone, city, address, avatar_url, cover_url, avatar_path, cover_path, role, account_status, saved_addresses, created_at';
+const PROFILE_SELECT_LEGACY =
+  'id, email, full_name, phone, city, address, avatar_url, cover_url, role, account_status, saved_addresses, created_at';
+
+function isMissingProfilePathColumnError(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  if (error.code === '42703') return true;
+  const msg = String(error.message || '').toLowerCase();
+  return msg.includes('avatar_path') || msg.includes('cover_path');
+}
 
 const addressSchema = z.object({
   id: z.string().max(120).optional(),
@@ -36,7 +53,29 @@ const uploadMediaSchema = z.object({
   dataUrl: z.string().min(20),
 });
 
-function formatProfile(profileRow: Record<string, unknown>, resellerRow?: Record<string, unknown> | null) {
+async function fetchOwnProfileRow(client: import('@supabase/supabase-js').SupabaseClient, userId: string) {
+  let result = await client
+    .from('profiles')
+    .select(PROFILE_SELECT_WITH_PATHS)
+    .eq('id', userId)
+    .maybeSingle();
+
+  if (result.error && isMissingProfilePathColumnError(result.error)) {
+    result = await client
+      .from('profiles')
+      .select(PROFILE_SELECT_LEGACY)
+      .eq('id', userId)
+      .maybeSingle();
+  }
+  return result;
+}
+
+async function formatProfileWithMedia(
+  client: import('@supabase/supabase-js').SupabaseClient,
+  profileRow: Record<string, unknown>,
+  resellerRow?: Record<string, unknown> | null
+) {
+  const media = await resolveProfileMediaUrls(client, profileRow);
   return {
     id: profileRow.id,
     email: profileRow.email,
@@ -44,8 +83,10 @@ function formatProfile(profileRow: Record<string, unknown>, resellerRow?: Record
     phone: profileRow.phone || '',
     city: profileRow.city || 'Dhaka',
     address: profileRow.address || '',
-    avatarUrl: profileRow.avatar_url || '',
-    coverUrl: profileRow.cover_url || '',
+    avatarUrl: media.avatarUrl,
+    coverUrl: media.coverUrl,
+    avatarPath: media.avatarPath,
+    coverPath: media.coverPath,
     role: profileRow.role,
     status: profileRow.account_status || '',
     savedAddresses: Array.isArray(profileRow.saved_addresses) ? profileRow.saved_addresses : [],
@@ -60,11 +101,7 @@ function formatProfile(profileRow: Record<string, unknown>, resellerRow?: Record
 // GET /api/profile — read strictly the authenticated user's own profile
 profileRouter.get('/', async (req, res) => {
   const auth = req.auth!;
-  const { data: profileRow, error } = await auth.client
-    .from('profiles')
-    .select('id, email, full_name, phone, city, address, avatar_url, cover_url, role, account_status, saved_addresses, created_at')
-    .eq('id', auth.userId)
-    .maybeSingle();
+  const { data: profileRow, error } = await fetchOwnProfileRow(auth.client, auth.userId);
 
   if (error) {
     return res.status(isSchemaMissingError(error) ? 503 : 500).json({
@@ -86,7 +123,8 @@ profileRouter.get('/', async (req, res) => {
     resellerRow = data || null;
   }
 
-  return res.json({ ok: true, profile: formatProfile(profileRow, resellerRow) });
+  const profile = await formatProfileWithMedia(auth.client, profileRow, resellerRow);
+  return res.json({ ok: true, profile });
 });
 
 // PATCH /api/profile — update strictly the authenticated user's own permitted fields
@@ -107,28 +145,39 @@ profileRouter.patch('/', async (req, res) => {
 
   let profileRow: Record<string, unknown> | null = null;
   if (Object.keys(updates).length > 0) {
-    const { data, error } = await auth.client
+    let updateRes = await auth.client
       .from('profiles')
       .update(updates)
       .eq('id', auth.userId)
-      .select('id, email, full_name, phone, city, address, avatar_url, cover_url, role, account_status, saved_addresses, created_at')
+      .select(PROFILE_SELECT_WITH_PATHS)
       .single();
 
-    if (error) {
-      return res.status(isSchemaMissingError(error) ? 503 : 400).json({
+    if (updateRes.error && isMissingProfilePathColumnError(updateRes.error)) {
+      updateRes = await auth.client
+        .from('profiles')
+        .update(updates)
+        .eq('id', auth.userId)
+        .select(PROFILE_SELECT_LEGACY)
+        .single();
+    }
+
+    if (updateRes.error) {
+      return res.status(isSchemaMissingError(updateRes.error) ? 503 : 400).json({
         ok: false,
-        error: isSchemaMissingError(error) ? 'Database schema not migrated yet.' : error.message,
+        error: isSchemaMissingError(updateRes.error)
+          ? 'Database schema not migrated yet.'
+          : updateRes.error.message,
       });
     }
-    profileRow = data;
+    profileRow = updateRes.data;
   } else {
-    const { data, error } = await auth.client
-      .from('profiles')
-      .select('id, email, full_name, phone, city, address, avatar_url, cover_url, role, account_status, saved_addresses, created_at')
-      .eq('id', auth.userId)
-      .single();
+    const { data, error } = await fetchOwnProfileRow(auth.client, auth.userId);
     if (error) return res.status(400).json({ ok: false, error: error.message });
     profileRow = data;
+  }
+
+  if (!profileRow) {
+    return res.status(404).json({ ok: false, error: 'Profile not found.' });
   }
 
   let resellerRow: Record<string, unknown> | null = null;
@@ -155,7 +204,8 @@ profileRouter.patch('/', async (req, res) => {
     }
   }
 
-  return res.json({ ok: true, profile: formatProfile(profileRow!, resellerRow) });
+  const profile = await formatProfileWithMedia(auth.client, profileRow, resellerRow);
+  return res.json({ ok: true, profile });
 });
 
 // POST /api/profile/media — upload own avatar or cover photo (strictly owner-scoped)
@@ -167,42 +217,88 @@ profileRouter.post('/media', async (req, res) => {
 
   const auth = req.auth!;
   const { kind, dataUrl } = parsed.data;
-  const column = kind === 'cover' ? 'cover_url' : 'avatar_url';
+  const urlColumn = kind === 'cover' ? 'cover_url' : 'avatar_url';
+  const pathColumn = kind === 'cover' ? 'cover_path' : 'avatar_path';
 
   try {
-    // Capture previous URL so we can clean it up best-effort after replacing
-    const { data: existing } = await auth.client
+    // Capture previous path/URL so we can clean it up best-effort after replacing
+    let existingRes = await auth.client
       .from('profiles')
-      .select(column)
+      .select(`${urlColumn}, ${pathColumn}`)
       .eq('id', auth.userId)
       .maybeSingle();
-    const prevUrl = String((existing as Record<string, unknown> | null)?.[column] || '');
+    if (existingRes.error && isMissingProfilePathColumnError(existingRes.error)) {
+      existingRes = await auth.client
+        .from('profiles')
+        .select(urlColumn)
+        .eq('id', auth.userId)
+        .maybeSingle();
+    }
+    const existingRow = (existingRes.data || null) as Record<string, unknown> | null;
+    const prevUrl = String(existingRow?.[urlColumn] || '');
+    const prevPath = String(existingRow?.[pathColumn] || '');
 
     const uploaded = await handleProfileImageUpload(auth.client, auth.userId, kind, dataUrl);
 
-    const { error: updateErr } = await auth.client
-      .from('profiles')
-      .update({ [column]: uploaded.url })
-      .eq('id', auth.userId);
+    if (uploaded.storagePath) {
+      // Private Supabase bucket: store permanent storage path, never an expiring signed URL.
+      const { error: updateErr } = await auth.client
+        .from('profiles')
+        .update({ [pathColumn]: uploaded.storagePath, [urlColumn]: '' })
+        .eq('id', auth.userId);
 
-    if (updateErr) {
-      await deleteProfileImageFromUrl(auth.client, auth.userId, uploaded.url);
-      return res.status(isSchemaMissingError(updateErr) ? 503 : 400).json({
-        ok: false,
-        error: updateErr.message.includes('cover_url')
-          ? 'Column "cover_url" not created yet. Run migration 007_profile_media_and_isolation.sql in Supabase SQL Editor.'
-          : updateErr.message,
-      });
-    }
+      if (updateErr) {
+        await deleteProfileImageByPath(auth.client, auth.userId, uploaded.storagePath);
+        if (isMissingProfilePathColumnError(updateErr)) {
+          return res.status(503).json({
+            ok: false,
+            error: `Column "${pathColumn}" not created yet. Run migration 014_phase_a_core_fixes.sql in Supabase SQL Editor.`,
+          });
+        }
+        return res.status(isSchemaMissingError(updateErr) ? 503 : 400).json({
+          ok: false,
+          error: updateErr.message.includes('cover_url')
+            ? 'Column "cover_url" not created yet. Run migration 007_profile_media_and_isolation.sql in Supabase SQL Editor.'
+            : updateErr.message,
+        });
+      }
 
-    if (prevUrl && prevUrl !== uploaded.url) {
-      await deleteProfileImageFromUrl(auth.client, auth.userId, prevUrl);
+      if (prevPath && prevPath !== uploaded.storagePath) {
+        await deleteProfileImageByPath(auth.client, auth.userId, prevPath);
+      } else if (prevUrl) {
+        await deleteProfileImageFromUrl(auth.client, auth.userId, prevUrl);
+      }
+    } else {
+      // Permanent public provider (e.g., Cloudinary): persist secure_url and clear private path.
+      let updateRes = await auth.client
+        .from('profiles')
+        .update({ [urlColumn]: uploaded.url, [pathColumn]: '' })
+        .eq('id', auth.userId);
+      if (updateRes.error && isMissingProfilePathColumnError(updateRes.error)) {
+        updateRes = await auth.client
+          .from('profiles')
+          .update({ [urlColumn]: uploaded.url })
+          .eq('id', auth.userId);
+      }
+      if (updateRes.error) {
+        return res.status(isSchemaMissingError(updateRes.error) ? 503 : 400).json({
+          ok: false,
+          error: updateRes.error.message,
+        });
+      }
+      if (prevPath) {
+        await deleteProfileImageByPath(auth.client, auth.userId, prevPath);
+      } else if (prevUrl && prevUrl !== uploaded.url) {
+        await deleteProfileImageFromUrl(auth.client, auth.userId, prevUrl);
+      }
     }
 
     return res.status(201).json({
       ok: true,
       kind,
       url: uploaded.url,
+      storagePath: uploaded.storagePath || '',
+      expiresIn: uploaded.expiresIn,
       provider: uploaded.provider,
       publicId: uploaded.publicId,
     });
@@ -222,27 +318,46 @@ profileRouter.delete('/media/:kind', async (req, res) => {
   }
 
   const auth = req.auth!;
-  const column = kind === 'cover' ? 'cover_url' : 'avatar_url';
+  const urlColumn = kind === 'cover' ? 'cover_url' : 'avatar_url';
+  const pathColumn = kind === 'cover' ? 'cover_path' : 'avatar_path';
 
-  const { data: existing } = await auth.client
+  let existingRes = await auth.client
     .from('profiles')
-    .select(column)
+    .select(`${urlColumn}, ${pathColumn}`)
     .eq('id', auth.userId)
     .maybeSingle();
-  const prevUrl = String((existing as Record<string, unknown> | null)?.[column] || '');
+  if (existingRes.error && isMissingProfilePathColumnError(existingRes.error)) {
+    existingRes = await auth.client
+      .from('profiles')
+      .select(urlColumn)
+      .eq('id', auth.userId)
+      .maybeSingle();
+  }
+  const existingRow = (existingRes.data || null) as Record<string, unknown> | null;
+  const prevUrl = String(existingRow?.[urlColumn] || '');
+  const prevPath = String(existingRow?.[pathColumn] || '');
 
-  const { error } = await auth.client
+  let clearRes = await auth.client
     .from('profiles')
-    .update({ [column]: '' })
+    .update({ [urlColumn]: '', [pathColumn]: '' })
     .eq('id', auth.userId);
-
-  if (error) {
-    return res.status(400).json({ ok: false, error: error.message });
+  if (clearRes.error && isMissingProfilePathColumnError(clearRes.error)) {
+    clearRes = await auth.client
+      .from('profiles')
+      .update({ [urlColumn]: '' })
+      .eq('id', auth.userId);
   }
 
+  if (clearRes.error) {
+    return res.status(400).json({ ok: false, error: clearRes.error.message });
+  }
+
+  if (prevPath) {
+    await deleteProfileImageByPath(auth.client, auth.userId, prevPath);
+  }
   if (prevUrl) {
     await deleteProfileImageFromUrl(auth.client, auth.userId, prevUrl);
   }
 
-  return res.json({ ok: true, kind, url: '' });
+  return res.json({ ok: true, kind, url: '', storagePath: '' });
 });

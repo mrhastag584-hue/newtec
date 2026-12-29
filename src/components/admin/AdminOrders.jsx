@@ -59,6 +59,8 @@ export default function AdminOrders() {
   const [confirmState, setConfirmState] = useState(null);
   const [busy, setBusy] = useState(false);
   const [paymentBusy, setPaymentBusy] = useState(false);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [restoreReason, setRestoreReason] = useState('');
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -175,6 +177,58 @@ export default function AdminOrders() {
           throw err;
         } finally {
           setPaymentBusy(false);
+        }
+      },
+    });
+  };
+
+  const canRestoreInventory =
+    Boolean(selectedOrder) &&
+    backendReady &&
+    ['Cancelled', 'Returned', 'Refunded'].includes(selectedOrder.status) &&
+    !selectedOrder.inventoryRestoredAt;
+
+  const handleRestoreInventory = () => {
+    if (!selectedOrder || !canRestoreInventory || restoreBusy) return;
+    const orderId = selectedOrder.id;
+    const reason =
+      restoreReason.trim() ||
+      (selectedOrder.status === 'Returned'
+        ? 'Parcel physically returned to warehouse and verified by admin'
+        : `Inventory restored after order ${selectedOrder.status}`);
+    setConfirmState({
+      title: isBn ? 'ফেরত আসা স্টক পুনরুদ্ধার করবেন?' : 'Restore Returned Stock?',
+      message: isBn
+        ? `অর্ডার ${orderId}-এর পণ্যগুলো গুদামে ফেরত এসেছে নিশ্চিত করে ইনভেন্টরি স্টকে যোগ করা হবে। এই কাজটি ডুপ্লিকেট হতে পারবে না।`
+        : `Confirm the parcel for order ${orderId} is physically back at the warehouse and restore its quantities to stock. Duplicate restoration is blocked automatically.`,
+      variant: 'primary',
+      action: async () => {
+        if (restoreBusy) return;
+        setRestoreBusy(true);
+        try {
+          const res = await apiClient.post(
+            `/api/admin/orders/${encodeURIComponent(orderId)}/restore-inventory`,
+            { reason }
+          );
+          if (!res?.ok) {
+            throw new Error(res?.error || 'Failed to restore inventory.');
+          }
+          setRestoreReason('');
+          await refreshOrders();
+          showToast(
+            isBn
+              ? `অর্ডার ${orderId}-এর স্টক সফলভাবে পুনরুদ্ধার হয়েছে।`
+              : `Stock restored for order ${orderId}.`,
+            'success'
+          );
+        } catch (err) {
+          showToast(
+            err?.message || (isBn ? 'স্টক পুনরুদ্ধার করা যায়নি।' : 'Failed to restore stock.'),
+            'info'
+          );
+          throw err;
+        } finally {
+          setRestoreBusy(false);
         }
       },
     });
@@ -457,8 +511,58 @@ export default function AdminOrders() {
                         : isBn ? 'পেমেন্ট নিশ্চিত করুন (Paid)' : 'Confirm Payment (Mark Paid)'}
                     </button>
                   )}
+                  {selectedOrder.inventoryRestoredAt && (
+                    <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold">
+                      {isBn ? 'ইনভেন্টরি স্টক পুনরুদ্ধার হয়েছে' : 'Inventory Restored'}
+                      <span className="block font-mono font-normal text-[10px] opacity-80">
+                        {String(selectedOrder.inventoryRestoredAt).slice(0, 16).replace('T', ' ')}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
+
+              {/* Failed Delivery Policy Notice (No Auto-Restoration) */}
+              {selectedOrder.status === 'Failed Delivery' && !selectedOrder.inventoryRestoredAt && (
+                <div className="rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <p>
+                    <strong className="font-semibold">
+                      {isBn ? 'Failed Delivery স্টক নীতি:' : 'Failed Delivery Stock Policy:'}
+                    </strong>{' '}
+                    {isBn
+                      ? 'Failed Delivery অবস্থায় স্টক স্বয়ংক্রিয়ভাবে ফেরত হয় না। পার্সেলটি শারীরিকভাবে গুদামে পৌঁছানোর পর স্ট্যাটাস "Returned" করুন এবং তারপর নিশ্চিত করে স্টক পুনরুদ্ধার করুন।'
+                      : 'Stock is NOT automatically restored on Failed Delivery. Only mark this order as "Returned" and restore stock after the parcel physically returns to the warehouse.'}
+                  </p>
+                </div>
+              )}
+
+              {/* Explicit Returned / Cancelled / Refunded Stock Restoration Action */}
+              {canRestoreInventory && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-[#0a111f] px-4 py-3 flex flex-col sm:flex-row sm:items-center gap-2.5">
+                  <input
+                    value={restoreReason}
+                    onChange={(e) => setRestoreReason(e.target.value)}
+                    placeholder={
+                      isBn
+                        ? 'ঐচ্ছিক নোট (যেমন: পার্সেল গুদামে যাচাই করা হয়েছে)'
+                        : 'Optional note (e.g., Parcel received & verified at warehouse)'
+                    }
+                    className="flex-1 h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0e1625] text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={restoreBusy || busy}
+                    onClick={handleRestoreInventory}
+                    className="h-9 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    {restoreBusy
+                      ? isBn ? 'পুনরুদ্ধার হচ্ছে...' : 'Restoring...'
+                      : isBn ? 'ফেরত আসা স্টক পুনরুদ্ধার করুন' : 'Restore Returned Stock'}
+                  </button>
+                </div>
+              )}
 
               {/* Live Shared Tracking Timeline */}
               <TrackingTimeline
@@ -580,7 +684,7 @@ export default function AdminOrders() {
                       <span className="text-slate-500">{isBn ? 'ডেলিভারি চার্জ' : 'Delivery Charge'}</span>
                       <span className="font-mono">{formatBDT(selectedOrder.deliveryFee || 0)}</span>
                     </div>
-                    {selectedOrder.estimatedProfit !== undefined && (
+                    {selectedOrder.type === 'reseller' && selectedOrder.estimatedProfit !== undefined && (
                       <div className="flex justify-between text-emerald-700 dark:text-emerald-400 font-semibold">
                         <span>{isBn ? 'রিসেলার লাভ' : 'Reseller Margin'}</span>
                         <span className="font-mono">+{formatBDT(selectedOrder.estimatedProfit)}</span>

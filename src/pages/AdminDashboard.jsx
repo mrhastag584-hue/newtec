@@ -156,6 +156,7 @@ export default function AdminDashboard() {
   const [editingProduct, setEditingProduct] = useState(null);
   const [editingOriginalStock, setEditingOriginalStock] = useState(null);
   const [editImages, setEditImages] = useState([]);
+  const [editOriginalImages, setEditOriginalImages] = useState([]);
   const [deleteProdTarget, setDeleteProdTarget] = useState(null);
   const [pendingProdAction, setPendingProdAction] = useState(null);
   const [prodActionBusy, setProdActionBusy] = useState(false);
@@ -295,20 +296,21 @@ export default function AdminDashboard() {
         ? [{ id: `main-${product.id}`, url: product.image, provider: 'external', publicId: '', altText: product.name, isPrimary: true }]
         : [];
     setEditImages(seedImgs);
+    setEditOriginalImages(seedImgs);
     if (backendReady && product.id) {
       try {
         const res = await apiClient.get(`/api/admin/products/${product.id}/images`);
-        if (res?.ok && Array.isArray(res.images) && res.images.length > 0) {
-          setEditImages(
-            res.images.map((im, i) => ({
-              id: im.id,
-              url: im.image_url,
-              provider: im.provider || 'supabase',
-              publicId: im.public_id || '',
-              altText: im.alt_text || product.name,
-              isPrimary: Boolean(im.is_primary ?? i === 0),
-            }))
-          );
+        if (res?.ok && Array.isArray(res.images)) {
+          const loaded = res.images.map((im, i) => ({
+            id: im.id,
+            url: im.image_url,
+            provider: im.provider || 'supabase',
+            publicId: im.public_id || '',
+            altText: im.alt_text || product.name,
+            isPrimary: Boolean(im.is_primary ?? i === 0),
+          }));
+          setEditImages(loaded);
+          setEditOriginalImages(loaded);
         }
       } catch {
         // Keep seeded preview images
@@ -877,9 +879,12 @@ export default function AdminDashboard() {
                   : `Update details, pricing, stock, and images for "${editingProduct.name}".`,
                 variant: 'primary',
                 action: async () => {
+                  const isDbUuid = (val) => /^[0-9a-f-]{36}$/i.test(String(val || ''));
+                  const removedAllImages = editOriginalImages.length > 0 && editImages.length === 0;
+                  const nextImageUrl = primaryImg?.url || (removedAllImages ? '' : editingProduct.image || '');
                   const payload = {
                     ...editingProduct,
-                    image: primaryImg?.url || editingProduct.image || '',
+                    image: nextImageUrl,
                     images: editImages,
                   };
                   if (backendReady) {
@@ -893,9 +898,11 @@ export default function AdminDashboard() {
                       badge: payload.badge || '',
                       description: payload.description || '',
                       isActive: payload.isActive !== false,
-                      image: payload.image,
                       ...extractSectionFlags(payload),
                     };
+                    if (editImages.length > 0 || removedAllImages) {
+                      patchBody.image = nextImageUrl;
+                    }
                     const nextStock = Number(payload.stock ?? 0);
                     if (editingOriginalStock === null || nextStock !== editingOriginalStock) {
                       patchBody.stock = nextStock;
@@ -904,11 +911,33 @@ export default function AdminDashboard() {
                     if (!res?.ok || !res.product?.id) {
                       throw new Error(res?.error || 'Failed to update product in database.');
                     }
-                    // Sync newly uploaded images when backend is ready
-                    for (const im of editImages) {
-                      if (im.url && im.provider !== 'external' && !String(im.id).match(/^[0-9a-f-]{36}$/i)) {
+
+                    const syncErrors = [];
+                    const currentDbIds = new Set(editImages.filter((im) => isDbUuid(im.id)).map((im) => im.id));
+
+                    // Delete removed DB gallery images
+                    for (const orig of editOriginalImages) {
+                      if (isDbUuid(orig.id) && !currentDbIds.has(orig.id)) {
                         try {
-                          await apiClient.post(`/api/admin/products/${res.product.id}/images`, {
+                          const delRes = await apiClient.delete(
+                            `/api/admin/products/${res.product.id}/images/${encodeURIComponent(orig.id)}`
+                          );
+                          if (delRes && delRes.ok === false) {
+                            syncErrors.push(delRes.error || 'Failed to remove an image.');
+                          }
+                        } catch (err) {
+                          syncErrors.push(err?.message || 'Failed to remove an image.');
+                        }
+                      }
+                    }
+
+                    // Upload/attach newly added gallery images
+                    for (const im of editImages) {
+                      if (im.url && !isDbUuid(im.id)) {
+                        const alreadyExists = editOriginalImages.some((orig) => orig.url === im.url && isDbUuid(orig.id));
+                        if (alreadyExists) continue;
+                        try {
+                          const addRes = await apiClient.post(`/api/admin/products/${res.product.id}/images`, {
                             url: im.url,
                             altText: im.altText || payload.name,
                             provider: im.provider || 'supabase',
@@ -917,11 +946,42 @@ export default function AdminDashboard() {
                             mimeType: im.mimeType || '',
                             fileSize: Number(im.size || 0),
                           });
-                        } catch {
-                          // Best effort per-image sync
+                          if (addRes && addRes.ok === false) {
+                            syncErrors.push(addRes.error || 'Failed to attach a new image.');
+                          }
+                        } catch (err) {
+                          syncErrors.push(err?.message || 'Failed to attach a new image.');
                         }
                       }
                     }
+
+                    // Update primary image flag when an existing DB image is newly marked primary
+                    if (primaryImg && isDbUuid(primaryImg.id)) {
+                      const prevOrig = editOriginalImages.find((orig) => orig.id === primaryImg.id);
+                      if (prevOrig && !prevOrig.isPrimary) {
+                        try {
+                          const primRes = await apiClient.patch(
+                            `/api/admin/products/${res.product.id}/images/${encodeURIComponent(primaryImg.id)}/primary`,
+                            {}
+                          );
+                          if (primRes && primRes.ok === false) {
+                            syncErrors.push(primRes.error || 'Failed to update primary image.');
+                          }
+                        } catch (err) {
+                          syncErrors.push(err?.message || 'Failed to update primary image.');
+                        }
+                      }
+                    }
+
+                    if (syncErrors.length > 0) {
+                      showToast?.(
+                        isBn
+                          ? `পণ্য সংরক্ষিত হয়েছে, তবে কিছু ছবি সিঙ্ক হয়নি: ${syncErrors[0]}`
+                          : `Product saved, but image sync reported an error: ${syncErrors[0]}`,
+                        'info'
+                      );
+                    }
+
                     updateProduct(res.product.id, { ...res.product, images: editImages });
                     setProdRefreshTick((tick) => tick + 1);
                   } else {
@@ -930,6 +990,7 @@ export default function AdminDashboard() {
                   setEditingProduct(null);
                   setEditingOriginalStock(null);
                   setEditImages([]);
+                  setEditOriginalImages([]);
                 },
               });
             }}

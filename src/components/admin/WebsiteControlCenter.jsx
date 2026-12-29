@@ -56,11 +56,13 @@ export default function WebsiteControlCenter({ onNavigateProducts }) {
     toggleCategoryActive,
     bulkSetCategoriesActive,
     updateCategory,
+    reorderCategory,
     addCategory,
     deleteCategory,
     toggleBrandActive,
     bulkSetBrandsActive,
     updateBrand,
+    reorderBrand,
     addBrand,
     deleteBrand,
     toggleSectionActive,
@@ -189,6 +191,9 @@ export default function WebsiteControlCenter({ onNavigateProducts }) {
       );
     });
   }, [brands, brandSearch, brandFilter]);
+
+  const canReorderCategories = canManageVisibility && !catSearch.trim() && catFilter === 'all';
+  const canReorderBrands = canManageVisibility && !brandSearch.trim() && brandFilter === 'all';
 
   const sortedSections = useMemo(
     () => [...homepageSections].sort((a, b) => (a.displayOrder ?? 99) - (b.displayOrder ?? 99)),
@@ -774,6 +779,24 @@ export default function WebsiteControlCenter({ onNavigateProducts }) {
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
+                          disabled={!canReorderCategories || filteredCategories[0]?.slug === cat.slug}
+                          onClick={() => reorderCategory(cat.slug, 'up')}
+                          aria-label={`Move ${cat.name} up`}
+                          className="h-8 w-8 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 flex items-center justify-center disabled:opacity-35"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canReorderCategories || filteredCategories[filteredCategories.length - 1]?.slug === cat.slug}
+                          onClick={() => reorderCategory(cat.slug, 'down')}
+                          aria-label={`Move ${cat.name} down`}
+                          className="h-8 w-8 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 flex items-center justify-center disabled:opacity-35"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
                           disabled={!canManageVisibility}
                           onClick={() => setEditingCat({ ...cat })}
                           className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1 disabled:opacity-40"
@@ -887,10 +910,28 @@ export default function WebsiteControlCenter({ onNavigateProducts }) {
                         <td className="px-5 py-3 text-right whitespace-nowrap">
                           <button
                             type="button"
+                            disabled={!canReorderCategories || filteredCategories[0]?.slug === cat.slug}
+                            onClick={() => reorderCategory(cat.slug, 'up')}
+                            aria-label={`Move ${cat.name} up`}
+                            className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-[#0b63ce] dark:hover:text-sky-400 disabled:opacity-35"
+                          >
+                            <ArrowUp className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!canReorderCategories || filteredCategories[filteredCategories.length - 1]?.slug === cat.slug}
+                            onClick={() => reorderCategory(cat.slug, 'down')}
+                            aria-label={`Move ${cat.name} down`}
+                            className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-[#0b63ce] dark:hover:text-sky-400 disabled:opacity-35"
+                          >
+                            <ArrowDown className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
                             disabled={!canManageVisibility}
                             onClick={() => setEditingCat({ ...cat })}
                             aria-label={`Edit ${cat.name}`}
-                            className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-[#0b63ce] dark:hover:text-sky-400 disabled:opacity-40"
+                            className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-[#0b63ce] dark:hover:text-sky-400 ml-1 disabled:opacity-40"
                           >
                             <Pencil className="w-4 h-4" />
                           </button>
@@ -1040,6 +1081,24 @@ export default function WebsiteControlCenter({ onNavigateProducts }) {
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
+                          disabled={!canReorderBrands || filteredBrands[0]?.id === brand.id}
+                          onClick={() => reorderBrand(brand.id, 'up')}
+                          aria-label={`Move ${brand.name} up`}
+                          className="h-8 w-8 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 flex items-center justify-center disabled:opacity-35"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canReorderBrands || filteredBrands[filteredBrands.length - 1]?.id === brand.id}
+                          onClick={() => reorderBrand(brand.id, 'down')}
+                          aria-label={`Move ${brand.name} down`}
+                          className="h-8 w-8 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 flex items-center justify-center disabled:opacity-35"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
                           disabled={!canManageVisibility}
                           onClick={() => setEditingBrand({ ...brand })}
                           className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1 disabled:opacity-40"
@@ -1148,10 +1207,28 @@ export default function WebsiteControlCenter({ onNavigateProducts }) {
                         <td className="px-5 py-3 text-right whitespace-nowrap">
                           <button
                             type="button"
+                            disabled={!canReorderBrands || filteredBrands[0]?.id === brand.id}
+                            onClick={() => reorderBrand(brand.id, 'up')}
+                            aria-label={`Move ${brand.name} up`}
+                            className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-[#0b63ce] dark:hover:text-sky-400 disabled:opacity-35"
+                          >
+                            <ArrowUp className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!canReorderBrands || filteredBrands[filteredBrands.length - 1]?.id === brand.id}
+                            onClick={() => reorderBrand(brand.id, 'down')}
+                            aria-label={`Move ${brand.name} down`}
+                            className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-[#0b63ce] dark:hover:text-sky-400 disabled:opacity-35"
+                          >
+                            <ArrowDown className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
                             disabled={!canManageVisibility}
                             onClick={() => setEditingBrand({ ...brand })}
                             aria-label={`Edit ${brand.name}`}
-                            className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-[#0b63ce] dark:hover:text-sky-400 disabled:opacity-40"
+                            className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-[#0b63ce] dark:hover:text-sky-400 ml-1 disabled:opacity-40"
                           >
                             <Pencil className="w-4 h-4" />
                           </button>

@@ -32,7 +32,12 @@ export function mapBrandRow(row: any) {
   };
 }
 
-export function mapProductRow(row: any) {
+export interface MapProductOptions {
+  includeResellerPrice?: boolean;
+}
+
+export function mapProductRow(row: any, options: MapProductOptions = {}) {
+  const includeResellerPrice = options.includeResellerPrice === true;
   const price = Number(row.price || 0);
   const originalPrice = Number(row.original_price || price);
   const resellerPrice = Number(row.reseller_price || Math.round(price * 0.9));
@@ -43,7 +48,36 @@ export function mapProductRow(row: any) {
       ? Math.round(((originalPrice - price) / originalPrice) * 100)
       : 0;
 
-  return {
+  const rawImages = Array.isArray(row.product_images)
+    ? [...row.product_images].sort((a: any, b: any) => {
+        const primaryDiff = Number(Boolean(b?.is_primary)) - Number(Boolean(a?.is_primary));
+        if (primaryDiff !== 0) return primaryDiff;
+        return Number(a?.display_order ?? 0) - Number(b?.display_order ?? 0);
+      })
+    : [];
+
+  const gallery = rawImages
+    .filter((img: any) => img && typeof img.image_url === 'string' && img.image_url.trim() !== '')
+    .map((img: any, idx: number) => ({
+      id: img.id || `img-${idx}`,
+      type: 'photo',
+      src: img.image_url,
+      url: img.image_url,
+      label: img.alt_text || (idx === 0 ? 'Main View' : `View ${idx + 1}`),
+      altText: img.alt_text || row.name || 'Product image',
+      isPrimary: Boolean(img.is_primary ?? idx === 0),
+      displayOrder: Number(img.display_order ?? idx),
+      provider: img.provider || 'supabase',
+      publicId: img.public_id || '',
+    }));
+
+  const primaryImage =
+    row.image_url ||
+    gallery.find((g) => g.isPrimary)?.src ||
+    gallery[0]?.src ||
+    '';
+
+  const mapped: Record<string, any> = {
     id: row.id,
     slug: row.slug,
     sku: row.sku,
@@ -54,14 +88,14 @@ export function mapProductRow(row: any) {
     description: row.description || '',
     price,
     originalPrice,
-    resellerPrice,
     discount,
     stock: Number(row.stock_quantity ?? row.stock ?? 0),
     rating: Number(row.rating ?? 4.8),
     reviewCount: Number(row.review_count ?? 0),
     badge: row.badge || '',
     visualType: row.visual_type || 'phone',
-    image: row.image_url || '',
+    image: primaryImage,
+    ...(gallery.length > 0 ? { gallery } : {}),
     colors: Array.isArray(row.colors) ? row.colors : ['Black'],
     storage: Array.isArray(row.storage_options) ? row.storage_options : ['Standard'],
     specifications:
@@ -77,23 +111,42 @@ export function mapProductRow(row: any) {
     productStatus: row.product_status || 'Active',
     updatedAt: row.updated_at || row.created_at || null,
   };
+
+  if (includeResellerPrice) {
+    mapped.resellerPrice = resellerPrice;
+  }
+
+  return mapped;
 }
 
-export function mapOrderRow(row: any) {
+export interface MapOrderOptions {
+  includeResellerFinancials?: boolean;
+}
+
+export function mapOrderRow(row: any, options: MapOrderOptions = {}) {
+  const isResellerOrder = (row.order_type || 'customer') === 'reseller';
+  const showResellerFinancials =
+    options.includeResellerFinancials === true && isResellerOrder;
+
   const items = Array.isArray(row.order_items)
-    ? row.order_items.map((item: any) => ({
-        id: item.id,
-        productId: item.product_id,
-        variantId: item.variant_id || null,
-        name: item.product_name_snapshot,
-        sku: item.product_sku_snapshot,
-        variant: item.variant_snapshot || 'Standard',
-        quantity: Number(item.quantity || 1),
-        returnedQuantity: Number(item.returned_quantity || 0),
-        unitPrice: Number(item.unit_price_snapshot || 0),
-        resellerPrice: Number(item.reseller_price_snapshot || 0),
-        lineTotal: Number(item.line_total || 0),
-      }))
+    ? row.order_items.map((item: any) => {
+        const mappedItem: Record<string, any> = {
+          id: item.id,
+          productId: item.product_id,
+          variantId: item.variant_id || null,
+          name: item.product_name_snapshot,
+          sku: item.product_sku_snapshot,
+          variant: item.variant_snapshot || 'Standard',
+          quantity: Number(item.quantity || 1),
+          returnedQuantity: Number(item.returned_quantity || 0),
+          unitPrice: Number(item.unit_price_snapshot || 0),
+          lineTotal: Number(item.line_total || 0),
+        };
+        if (showResellerFinancials) {
+          mappedItem.resellerPrice = Number(item.reseller_price_snapshot || 0);
+        }
+        return mappedItem;
+      })
     : [];
 
   const trackingHistory = Array.isArray(row.order_tracking_events)
@@ -108,7 +161,7 @@ export function mapOrderRow(row: any) {
         }))
     : [];
 
-  return {
+  const mapped: Record<string, any> = {
     id: row.order_number || row.id,
     dbId: row.id,
     type: row.order_type || 'customer',
@@ -133,14 +186,19 @@ export function mapOrderRow(row: any) {
     discount: Number(row.discount_amount || 0),
     deliveryFee: Number(row.delivery_fee || 0),
     total: Number(row.total_amount || 0),
-    resellerCostTotal: Number(row.reseller_cost_total || 0),
-    sellingPriceTotal: row.order_type === 'reseller' ? Number(row.subtotal || 0) : 0,
-    estimatedProfit: Number(row.reseller_profit_total || 0),
     internalNotes: Array.isArray(row.internal_notes) ? row.internal_notes : [],
     inventoryRestoredAt: row.inventory_restored_at || null,
     items,
     trackingHistory,
   };
+
+  if (showResellerFinancials) {
+    mapped.resellerCostTotal = Number(row.reseller_cost_total || 0);
+    mapped.sellingPriceTotal = Number(row.subtotal || 0);
+    mapped.estimatedProfit = Number(row.reseller_profit_total || 0);
+  }
+
+  return mapped;
 }
 
 export function mapWalletTransactionRow(row: any) {

@@ -74,6 +74,11 @@ export default function ProfileView({
   const canEditMedia = Boolean(onSave || onUploadMedia);
   const activeCoverUrl = previewCover || user?.coverUrl || '';
   const activeAvatarUrl = previewAvatar || user?.avatarUrl || '';
+  const [coverImgFailed, setCoverImgFailed] = useState(false);
+
+  useEffect(() => {
+    setCoverImgFailed(false);
+  }, [activeCoverUrl]);
 
   const validateAndReadImage = (file, kind) => {
     setMediaError('');
@@ -179,10 +184,11 @@ export default function ProfileView({
       <div className="bg-white dark:bg-[#0e1625] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
         {/* Cover Photo Banner */}
         <div className="relative h-32 sm:h-44 md:h-48 w-full bg-gradient-to-r from-[#07192f] via-[#0b63ce] to-[#0284c7] overflow-hidden">
-          {activeCoverUrl && (
+          {activeCoverUrl && !coverImgFailed && (
             <img
               src={activeCoverUrl}
               alt={isBn ? 'কভার ছবি' : 'Profile cover photo'}
+              onError={() => setCoverImgFailed(true)}
               className="w-full h-full object-cover"
             />
           )}

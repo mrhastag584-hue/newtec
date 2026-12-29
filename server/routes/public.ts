@@ -59,13 +59,22 @@ publicRouter.get('/catalog', async (_req, res) => {
     return res.status(503).json({ ok: false, schemaReady: false, error: 'Supabase not configured.' });
   }
 
-  const [catRes, brandRes, prodRes, bannerRes, settingsRes] = await Promise.all([
+  const [catRes, brandRes, prodResWithImages, bannerRes, settingsRes] = await Promise.all([
     supabase.from('categories').select('*').eq('is_active', true).order('display_order', { ascending: true }),
     supabase.from('brands').select('*').eq('is_active', true).order('display_order', { ascending: true }),
-    supabase.from('products').select('*').eq('is_active', true).eq('product_status', 'Active'),
+    supabase.from('products').select('*, product_images(*)').eq('is_active', true).eq('product_status', 'Active'),
     supabase.from('banners').select('*').eq('is_active', true).order('display_order', { ascending: true }),
     supabase.from('site_settings').select('key, value').eq('is_public', true),
   ]);
+
+  let prodRes = prodResWithImages;
+  if (prodRes.error && (prodRes.error.code === '42501' || isSchemaMissingError(prodRes.error))) {
+    prodRes = await supabase
+      .from('products')
+      .select('*')
+      .eq('is_active', true)
+      .eq('product_status', 'Active');
+  }
 
   const firstErr = catRes.error || brandRes.error || prodRes.error;
   if (firstErr) {
@@ -84,9 +93,9 @@ publicRouter.get('/catalog', async (_req, res) => {
   const brands = (brandRes.data || []).map(mapBrandRow);
   const activeBrandSet = new Set(brands.map((b) => b.name.toLowerCase()));
 
-  // Defense-in-depth alongside PostgreSQL RLS
+  // Defense-in-depth alongside PostgreSQL RLS; public catalog never exposes resellerPrice
   const products = (prodRes.data || [])
-    .map(mapProductRow)
+    .map((row) => mapProductRow(row, { includeResellerPrice: false }))
     .filter(
       (p) =>
         p.isActive &&
@@ -182,7 +191,10 @@ publicRouter.get('/products', async (req, res) => {
     });
   }
 
-  return res.json({ ok: true, products: (data || []).map(mapProductRow) });
+  return res.json({
+    ok: true,
+    products: (data || []).map((row) => mapProductRow(row, { includeResellerPrice: false })),
+  });
 });
 
 publicRouter.get('/products/:slug', async (req, res) => {
@@ -194,12 +206,23 @@ publicRouter.get('/products/:slug', async (req, res) => {
     return res.status(400).json({ ok: false, error: 'Invalid product slug.' });
   }
 
-  const { data, error } = await supabase
+  let { data, error } = await supabase
     .from('products')
-    .select('*')
+    .select('*, product_images(*)')
     .eq('slug', slug)
     .eq('is_active', true)
     .maybeSingle();
+
+  if (error && (error.code === '42501' || isSchemaMissingError(error))) {
+    const fallback = await supabase
+      .from('products')
+      .select('*')
+      .eq('slug', slug)
+      .eq('is_active', true)
+      .maybeSingle();
+    data = fallback.data;
+    error = fallback.error;
+  }
 
   if (error) {
     return res.status(isSchemaMissingError(error) ? 503 : 500).json({
@@ -220,7 +243,7 @@ publicRouter.get('/products/:slug', async (req, res) => {
 
   return res.json({
     ok: true,
-    product: mapProductRow(data),
+    product: mapProductRow(data, { includeResellerPrice: false }),
     reviews: reviews || [],
   });
 });

@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useRef, useState, useEffect } from 'react';
 import { Camera, Loader2 } from 'lucide-react';
 
 const ALLOWED_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
@@ -33,6 +33,11 @@ export default function UserAvatar({
   const resolvedSrc = src !== undefined ? src : (user?.photoURL || user?.avatarUrl || '');
   const resolvedName = name || user?.name || user?.businessName || 'TechVault User';
   const sizeCls = SIZES[size] || SIZES.md;
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [resolvedSrc]);
 
   const handleFileChange = (e) => {
     const file = e.target.files?.[0];
@@ -63,10 +68,11 @@ export default function UserAvatar({
 
   return (
     <div className={`relative inline-flex shrink-0 ${className}`}>
-      {resolvedSrc ? (
+      {resolvedSrc && !imgFailed ? (
         <img
           src={resolvedSrc}
           alt={resolvedName}
+          onError={() => setImgFailed(true)}
           className={`${sizeCls} rounded-full object-cover ring-4 ring-white dark:ring-[#0e1625] shadow-md bg-slate-100 dark:bg-slate-800`}
         />
       ) : (

@@ -1,6 +1,6 @@
-import { useState } from 'react';
-import { Link } from 'react-router-dom';
-import { CheckCircle2, Truck, CreditCard, ShieldCheck } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { CheckCircle2, Truck, CreditCard, ShieldCheck, Lock } from 'lucide-react';
 import { useStore } from '../context/StoreContext.jsx';
 import { useLanguage } from '../context/LanguageContext.jsx';
 import { cartService } from '../lib/cartService.js';
@@ -14,9 +14,26 @@ const PAYMENT_OPTIONS = [
   { id: 'Card Payment', desc: 'Visa / Mastercard / Amex / EMI.', descBn: 'ভিসা / মাস্টারকার্ড / অ্যামেক্স / ইএমআই।' },
 ];
 
+function makeCheckoutIdempotencyKey() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `ord-${crypto.randomUUID()}`;
+  }
+  return `ord-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function formatCartVariantLabel(item) {
+  const color = String(item?.color || '').trim();
+  const storage = String(item?.storage || '').trim();
+  if (color && storage) return `${color} / ${storage}`;
+  return color || storage || 'Standard';
+}
+
 export default function CheckoutPage() {
-  const { cart, user, coupons, placeCustomerOrder, showToast } = useStore();
+  const { cart, user, authLoading, coupons, placeCustomerOrder, showToast } = useStore();
   const { t, isBn } = useLanguage();
+  const navigate = useNavigate();
+  const idempotencyRef = useRef({ fingerprint: '', key: '' });
+  const authRedirectedRef = useRef(false);
   const [form, setForm] = useState({
     customerName: user?.name || '',
     phone: user?.phone || '',
@@ -30,6 +47,20 @@ export default function CheckoutPage() {
   const [couponInput, setCouponInput] = useState('');
   const [appliedCoupon, setAppliedCoupon] = useState(null);
   const [confirmedOrder, setConfirmedOrder] = useState(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!authLoading && !user?.id && !authRedirectedRef.current && !confirmedOrder) {
+      authRedirectedRef.current = true;
+      showToast(
+        isBn
+          ? 'অর্ডার করার জন্য অনুগ্রহ করে সাইন ইন করুন।'
+          : 'Please sign in before placing an order.',
+        'info'
+      );
+      navigate('/login', { replace: true, state: { from: '/checkout' } });
+    }
+  }, [authLoading, user?.id, confirmedOrder, navigate, showToast, isBn]);
 
   const rawDeliveryFee =
     form.deliveryMethod === 'Express Dhaka Courier'
@@ -66,34 +97,76 @@ export default function CheckoutPage() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (cart.length === 0) return;
+    if (cart.length === 0 || submitting || authLoading) return;
+    if (!user?.id) {
+      showToast(
+        isBn
+          ? 'অর্ডার করার জন্য অনুগ্রহ করে সাইন ইন করুন।'
+          : 'Please sign in before placing an order.',
+        'info'
+      );
+      navigate('/login', { replace: true, state: { from: '/checkout' } });
+      return;
+    }
 
+    const normalizedItems = cart.map((i) => ({
+      productId: i.id,
+      name: i.name,
+      variantId: i.variantId || null,
+      variant: formatCartVariantLabel(i),
+      quantity: i.quantity,
+    }));
+    const fullAddress = `${form.address}, ${form.area}, ${form.city}`;
+    const fingerprint = JSON.stringify({
+      userId: user.id,
+      customerName: form.customerName.trim(),
+      phone: form.phone.trim(),
+      email: form.email.trim(),
+      address: fullAddress.trim(),
+      deliveryMethod: form.deliveryMethod,
+      paymentMethod: form.paymentMethod,
+      couponCode: appliedCoupon?.code || '',
+      items: [...normalizedItems]
+        .map((i) => ({
+          productId: i.productId,
+          variantId: i.variantId,
+          variant: i.variant,
+          quantity: i.quantity,
+        }))
+        .sort((a, b) =>
+          `${a.productId}:${a.variantId || ''}:${a.variant}`.localeCompare(
+            `${b.productId}:${b.variantId || ''}:${b.variant}`
+          )
+        ),
+    });
+
+    if (idempotencyRef.current.fingerprint !== fingerprint || !idempotencyRef.current.key) {
+      idempotencyRef.current = {
+        fingerprint,
+        key: makeCheckoutIdempotencyKey(),
+      };
+    }
+
+    setSubmitting(true);
     try {
       const order = await placeCustomerOrder({
-        customerId: user?.id || 'guest',
         customerName: form.customerName,
         phone: form.phone,
         email: form.email,
-        address: `${form.address}, ${form.area}, ${form.city}`,
+        address: fullAddress,
         paymentMethod: form.paymentMethod,
         deliveryMethod: form.deliveryMethod,
         couponCode: appliedCoupon?.code || '',
-        subtotal: totals.subtotal,
-        discount: totals.couponDiscount,
-        deliveryFee: totals.deliveryFee,
-        total: totals.total,
-        items: cart.map((i) => ({
-          productId: i.id,
-          name: i.name,
-          variant: `${i.color}${i.storage ? ` · ${i.storage}` : ''}`,
-          quantity: i.quantity,
-          unitPrice: i.price,
-        })),
+        idempotencyKey: idempotencyRef.current.key,
+        items: normalizedItems,
       });
+      idempotencyRef.current = { fingerprint: '', key: '' };
       setConfirmedOrder(order);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch {
-      // Toast error already displayed by StoreContext
+      // Keep idempotencyRef intact so retries reuse the same key; toast already shown by StoreContext
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -153,6 +226,31 @@ export default function CheckoutPage() {
         <Link to="/shop" className="btn-premium-primary px-5 py-2.5 rounded-xl text-sm">
           {t('cart.explore')}
         </Link>
+      </div>
+    );
+  }
+
+  if (!authLoading && !user?.id) {
+    return (
+      <div className="max-w-lg mx-auto px-4 py-16">
+        <div className="bg-white dark:bg-[#0e1625] border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center">
+          <Lock className="w-10 h-10 text-[#0b63ce] dark:text-sky-400 mx-auto mb-3" />
+          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">
+            {isBn ? 'অর্ডার করতে সাইন ইন করুন' : 'Sign in to complete checkout'}
+          </h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-2 mb-6">
+            {isBn
+              ? 'নিরাপদ অর্ডার ট্র্যাকিং ও স্টক সুরক্ষার জন্য আপনার অ্যাকাউন্টে সাইন ইন করা প্রয়োজন।'
+              : 'Please sign in to your account before placing an order so your purchase and inventory are securely verified.'}
+          </p>
+          <Link
+            to="/login"
+            state={{ from: '/checkout' }}
+            className="btn-premium-primary inline-flex items-center justify-center px-5 py-2.5 rounded-xl text-sm"
+          >
+            {isBn ? 'সাইন ইন করুন' : 'Sign in to continue'}
+          </Link>
+        </div>
       </div>
     );
   }
@@ -411,9 +509,14 @@ export default function CheckoutPage() {
 
           <button
             type="submit"
-            className="btn-premium-primary w-full min-h-[46px] py-3 rounded-xl text-sm"
+            disabled={submitting || authLoading}
+            className="btn-premium-primary w-full min-h-[46px] py-3 rounded-xl text-sm disabled:opacity-60 disabled:cursor-not-allowed"
           >
-            {t('checkout.placeOrder')}
+            {submitting
+              ? isBn
+                ? 'অর্ডার প্রক্রিয়াকরণ হচ্ছে...'
+                : 'Placing order...'
+              : t('checkout.placeOrder')}
           </button>
 
           <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-center gap-1.5">

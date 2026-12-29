@@ -5,7 +5,7 @@ const LEGACY_AUTH_KEY = 'techvault_auth_user_v1';
 const VALID_ROLES = new Set(['admin', 'reseller', 'customer']);
 
 const EXTENDED_PROFILE_COLUMNS =
-  'id, email, full_name, phone, city, address, avatar_url, cover_url, business_name, division, role, account_status, saved_addresses, created_at';
+  'id, email, full_name, phone, city, address, avatar_url, cover_url, avatar_path, cover_path, business_name, division, role, account_status, saved_addresses, created_at';
 const BASE_PROFILE_COLUMNS =
   'id, email, full_name, phone, city, address, avatar_url, role, account_status, saved_addresses, created_at';
 const CORE_PROFILE_COLUMNS = 'id, email, full_name, role, account_status';
@@ -97,8 +97,20 @@ function mapSupabaseProfile(authUser, profileRow, resellerRow = null, applicatio
     resellerApplication: mappedApplication,
     city: profileRow?.city || meta.city || mappedApplication?.city || 'Dhaka',
     address: profileRow?.address || meta.address || mappedApplication?.address || '',
-    avatarUrl: profileRow?.avatar_url || '',
-    coverUrl: profileRow?.cover_url || '',
+    avatarUrl:
+      typeof profileRow?.avatar_url === 'string' &&
+      !profileRow.avatar_url.includes('/storage/v1/object/public/profile-media/') &&
+      !profileRow.avatar_url.includes('/storage/v1/object/sign/profile-media/')
+        ? profileRow.avatar_url
+        : '',
+    coverUrl:
+      typeof profileRow?.cover_url === 'string' &&
+      !profileRow.cover_url.includes('/storage/v1/object/public/profile-media/') &&
+      !profileRow.cover_url.includes('/storage/v1/object/sign/profile-media/')
+        ? profileRow.cover_url
+        : '',
+    avatarPath: profileRow?.avatar_path || '',
+    coverPath: profileRow?.cover_path || '',
     bankAccount: resellerRow?.payout_account || undefined,
     joinedDate: (profileRow?.created_at || authUser.created_at || new Date().toISOString()).slice(0, 10),
     status,

@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import { Router } from 'express';
 import { requireAuth, requireRole, requireActiveReseller } from '../auth.ts';
 import { createOrderSchema, formatZodError, withdrawalRequestCreateSchema } from '../validation.ts';
@@ -11,6 +10,7 @@ import {
   mapWithdrawalRequestRow,
 } from '../mappers.ts';
 import { resolveDeliveryZoneId } from '../deliveryZone.ts';
+import { extractValidIdempotencyKey, resolveOrderItemsWithVariants } from './orders.ts';
 
 export const resellerRouter = Router();
 
@@ -92,7 +92,7 @@ resellerRouter.get('/products', requireActiveReseller, async (req, res) => {
   }
 
   const products = (data || []).map((row) => {
-    const mapped = mapProductRow(row);
+    const mapped = mapProductRow(row, { includeResellerPrice: true });
     const entry = assignedMap.get(row.id);
     if (entry && entry.customPrice !== null) {
       mapped.resellerPrice = entry.customPrice;
@@ -119,7 +119,10 @@ resellerRouter.get('/sales', requireActiveReseller, async (req, res) => {
   if (error) {
     return res.status(500).json({ ok: false, error: 'Failed to load reseller orders.' });
   }
-  return res.json({ ok: true, orders: (data || []).map(mapOrderRow) });
+  return res.json({
+    ok: true,
+    orders: (data || []).map((row) => mapOrderRow(row, { includeResellerFinancials: true })),
+  });
 });
 
 resellerRouter.get('/wallet', requireActiveReseller, async (req, res) => {
@@ -361,12 +364,23 @@ resellerRouter.post('/orders', requireActiveReseller, async (req, res) => {
   }
 
   const auth = req.auth!;
-  const headerIdem = String(req.headers['idempotency-key'] || '').trim();
-  const idempotencyKey =
-    parsed.data.idempotencyKey ||
-    (headerIdem.length >= 8 && headerIdem.length <= 128 && /^[A-Za-z0-9._:-]+$/.test(headerIdem)
-      ? headerIdem
-      : `rs-ord-${crypto.randomUUID()}`);
+  const idempotencyKey = extractValidIdempotencyKey(
+    parsed.data.idempotencyKey,
+    req.headers['idempotency-key']
+  );
+  if (!idempotencyKey) {
+    return res.status(400).json({
+      ok: false,
+      error: 'A valid idempotencyKey (8-128 chars) or Idempotency-Key header is required.',
+    });
+  }
+
+  const resolvedItems = await resolveOrderItemsWithVariants(auth.client, parsed.data.items, {
+    includeSellingPrice: true,
+  });
+  if (!resolvedItems.ok) {
+    return res.status(resolvedItems.status).json({ ok: false, error: resolvedItems.error });
+  }
 
   const deliveryZoneId = await resolveDeliveryZoneId(
     auth.client,
@@ -387,13 +401,7 @@ resellerRouter.post('/orders', requireActiveReseller, async (req, res) => {
     shipping_address: parsed.data.address,
     delivery_method: parsed.data.deliveryMethod || 'Nationwide Insured Courier',
     payment_method: parsed.data.paymentMethod || 'Cash on Delivery',
-    items: parsed.data.items.map((item) => ({
-      product_id: item.productId,
-      ...(item.variantId ? { variant_id: item.variantId } : {}),
-      quantity: item.quantity,
-      variant: item.variant || 'Standard',
-      selling_price: item.sellingPrice,
-    })),
+    items: resolvedItems.items,
   };
 
   const { data, error } = await auth.client.rpc('create_order_atomic', { p_payload: payload });
@@ -401,5 +409,10 @@ resellerRouter.post('/orders', requireActiveReseller, async (req, res) => {
     return res.status(400).json({ ok: false, error: error.message || 'Reseller order failed.' });
   }
 
-  return res.status(201).json({ ok: true, order: data });
+  const isReplay = Boolean((data as Record<string, unknown> | null)?.idempotent_replay);
+  return res.status(isReplay ? 200 : 201).json({
+    ok: true,
+    idempotentReplay: isReplay,
+    order: data,
+  });
 });

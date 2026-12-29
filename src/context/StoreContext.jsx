@@ -36,9 +36,26 @@ function reconcileCartWithCatalog(cartItems, liveProducts) {
     const color = item.color || dbProduct.colors?.[0] || 'Standard';
     const storage = item.storage !== undefined ? item.storage : dbProduct.storage?.[0] || '';
     const variantKey = `${dbProduct.id}__${color}__${storage}`;
+    let variantId = item.variantId || null;
+    if (Array.isArray(dbProduct.variants) && dbProduct.variants.length > 0) {
+      const byVariantId = variantId
+        ? dbProduct.variants.find((v) => v && v.id === variantId && v.isActive !== false)
+        : null;
+      const byAttrs = !byVariantId
+        ? dbProduct.variants.find(
+            (v) =>
+              v &&
+              v.isActive !== false &&
+              String(v.color || '').toLowerCase() === String(color || '').toLowerCase() &&
+              String(v.storage || '').toLowerCase() === String(storage || '').toLowerCase()
+          )
+        : null;
+      variantId = (byVariantId || byAttrs)?.id || variantId;
+    }
     const refreshed = {
       ...item,
       variantKey,
+      variantId,
       id: dbProduct.id,
       slug: dbProduct.slug,
       name: dbProduct.name,
@@ -48,7 +65,7 @@ function reconcileCartWithCatalog(cartItems, liveProducts) {
       image: dbProduct.image,
       price: dbProduct.price,
       originalPrice: dbProduct.originalPrice,
-      resellerPrice: dbProduct.resellerPrice,
+      ...(dbProduct.resellerPrice !== undefined ? { resellerPrice: dbProduct.resellerPrice } : { resellerPrice: undefined }),
       stock: dbProduct.stock,
       color,
       storage,
@@ -57,9 +74,9 @@ function reconcileCartWithCatalog(cartItems, liveProducts) {
 
     if (
       refreshed.variantKey !== item.variantKey ||
+      refreshed.variantId !== (item.variantId || null) ||
       refreshed.price !== item.price ||
       refreshed.originalPrice !== item.originalPrice ||
-      refreshed.resellerPrice !== item.resellerPrice ||
       refreshed.stock !== item.stock ||
       refreshed.name !== item.name ||
       refreshed.image !== item.image ||
@@ -88,6 +105,10 @@ export function StoreProvider({ children }) {
   const [authError, setAuthError] = useState(null);
   const authEpochRef = useRef(0);
   const authUserIdRef = useRef(null);
+  const adminCatalogLoadedRef = useRef(false);
+  const categoriesRef = useRef(categories);
+  const brandsRef = useRef(brands);
+  const homepageSectionsRef = useRef(homepageSections);
   const [cart, setCart] = useState(() => cartService.loadCart(null));
   const cartRef = useRef(cart);
   const [wishlist, setWishlist] = useState(() => cartService.loadWishlist(null));
@@ -121,11 +142,17 @@ export function StoreProvider({ children }) {
         const res = await apiClient.get('/api/catalog');
         if (cancelled || !res?.ok || !res.schemaReady) return;
         setBackendReady(true);
-        if (Array.isArray(res.categories) && res.categories.length > 0) {
-          setCategories(res.categories.map(applyCategoryAssetFallback));
-        }
-        if (Array.isArray(res.brands) && res.brands.length > 0) {
-          setBrands(res.brands);
+        if (!adminCatalogLoadedRef.current) {
+          if (Array.isArray(res.categories)) {
+            const nextCats = visibilityService.sortByOrder(res.categories.map(applyCategoryAssetFallback));
+            setCategories(nextCats);
+            visibilityService.saveCategories(nextCats);
+          }
+          if (Array.isArray(res.brands)) {
+            const nextBrands = visibilityService.sortByOrder(res.brands);
+            setBrands(nextBrands);
+            visibilityService.saveBrands(nextBrands);
+          }
         }
         if (Array.isArray(res.products)) {
           setAllProducts(res.products);
@@ -143,9 +170,9 @@ export function StoreProvider({ children }) {
             }
           }
         }
-        if (res.settings?.homepage_sections && Array.isArray(res.settings.homepage_sections)) {
-          setHomepageSections(res.settings.homepage_sections);
-        }
+        const mergedSections = visibilityService.mergeHomepageSections(res.settings?.homepage_sections);
+        setHomepageSections(mergedSections);
+        visibilityService.saveSections(mergedSections);
         if (res.settings?.store_profile && typeof res.settings.store_profile === 'object') {
           setSiteSettings((prev) => ({ ...prev, ...res.settings.store_profile }));
         }
@@ -179,6 +206,40 @@ export function StoreProvider({ children }) {
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  useEffect(() => {
+    categoriesRef.current = categories;
+  }, [categories]);
+
+  useEffect(() => {
+    brandsRef.current = brands;
+  }, [brands]);
+
+  useEffect(() => {
+    homepageSectionsRef.current = homepageSections;
+  }, [homepageSections]);
+
+  const refreshPublicCatalogVisibility = useCallback(async () => {
+    try {
+      const res = await apiClient.get('/api/catalog');
+      if (!res?.ok || !res.schemaReady || adminCatalogLoadedRef.current) return;
+      if (Array.isArray(res.categories)) {
+        const nextCats = visibilityService.sortByOrder(res.categories.map(applyCategoryAssetFallback));
+        setCategories(nextCats);
+        visibilityService.saveCategories(nextCats);
+      }
+      if (Array.isArray(res.brands)) {
+        const nextBrands = visibilityService.sortByOrder(res.brands);
+        setBrands(nextBrands);
+        visibilityService.saveBrands(nextBrands);
+      }
+      const mergedSections = visibilityService.mergeHomepageSections(res.settings?.homepage_sections);
+      setHomepageSections(mergedSections);
+      visibilityService.saveSections(mergedSections);
+    } catch {
+      // Keep current state if transient network failure occurs
+    }
   }, []);
 
   const resetPrivateState = useCallback(() => {
@@ -237,6 +298,24 @@ export function StoreProvider({ children }) {
         // Migration 008 not yet applied; keep user-scoped wishlist cache
       }
 
+      // Fresh signed URLs for private profile media (avatar/cover) via authenticated backend
+      try {
+        const profileRes = await apiClient.get('/api/profile');
+        if (profileRes?.ok && profileRes.profile && authUserIdRef.current === targetUser.id) {
+          setUser((prev) => {
+            if (!prev || prev.id !== targetUser.id) return prev;
+            return authService.updateProfile(prev, {
+              avatarUrl: profileRes.profile.avatarUrl ?? prev.avatarUrl,
+              coverUrl: profileRes.profile.coverUrl ?? prev.coverUrl,
+              avatarPath: profileRes.profile.avatarPath ?? prev.avatarPath,
+              coverPath: profileRes.profile.coverPath ?? prev.coverPath,
+            });
+          });
+        }
+      } catch {
+        // Keep existing profile state when backend profile fetch is unavailable
+      }
+
       // Latest reseller application status (strictly own user, never overrides role or status)
       try {
         const appRes = await apiClient.get('/api/reseller-applications/mine');
@@ -251,6 +330,32 @@ export function StoreProvider({ children }) {
         }
       } catch {
         // Migration 008 not yet applied
+      }
+
+      // Authoritative full categories & brands fetch for Admin (includes inactive entries)
+      if (targetUser.role === 'admin' && targetUser.accountStatus !== 'Suspended' && targetUser.status === 'Active') {
+        try {
+          const [catRes, brandRes] = await Promise.all([
+            apiClient.get('/api/admin/categories'),
+            apiClient.get('/api/admin/brands'),
+          ]);
+          if (authUserIdRef.current === targetUser.id) {
+            if (catRes?.ok && Array.isArray(catRes.categories)) {
+              const fullCats = visibilityService.sortByOrder(catRes.categories.map(applyCategoryAssetFallback));
+              adminCatalogLoadedRef.current = true;
+              setCategories(fullCats);
+              visibilityService.saveCategories(fullCats);
+            }
+            if (brandRes?.ok && Array.isArray(brandRes.brands)) {
+              const fullBrands = visibilityService.sortByOrder(brandRes.brands);
+              adminCatalogLoadedRef.current = true;
+              setBrands(fullBrands);
+              visibilityService.saveBrands(fullBrands);
+            }
+          }
+        } catch (err) {
+          console.warn('[TechVault Admin] Failed to hydrate full categories/brands:', err?.message || err);
+        }
       }
 
       // Authoritative orders fetch (all orders for Admin, reseller orders for active reseller, own orders otherwise)
@@ -298,8 +403,12 @@ export function StoreProvider({ children }) {
       setCart(cartService.loadCart(null));
       setWishlist(cartService.loadWishlist(null));
       setRecentIds(cartService.loadRecent(null));
+      if (adminCatalogLoadedRef.current) {
+        adminCatalogLoadedRef.current = false;
+        refreshPublicCatalogVisibility();
+      }
     },
-    [resetPrivateState]
+    [resetPrivateState, refreshPublicCatalogVisibility]
   );
 
   const applyVerifiedUser = useCallback(
@@ -495,9 +604,20 @@ export function StoreProvider({ children }) {
         showToast('Unable to add product to cart. Please refresh the catalog and try again.', 'info');
         return;
       }
-      const { color, storage, quantity = 1, openDrawer = false } = options;
+      const { color, storage, variantId, quantity = 1, openDrawer = false } = options;
       const selectedColor = color || product.colors?.[0] || 'Standard';
       const selectedStorage = storage || product.storage?.[0] || '';
+      let resolvedVariantId = variantId || null;
+      if (!resolvedVariantId && Array.isArray(product.variants) && product.variants.length > 0) {
+        const matched = product.variants.find(
+          (v) =>
+            v &&
+            v.isActive !== false &&
+            String(v.color || '').toLowerCase() === String(selectedColor || '').toLowerCase() &&
+            String(v.storage || '').toLowerCase() === String(selectedStorage || '').toLowerCase()
+        );
+        if (matched?.id) resolvedVariantId = matched.id;
+      }
       const variantKey = `${product.id}__${selectedColor}__${selectedStorage}`;
 
       setCart((prev) => {
@@ -505,7 +625,11 @@ export function StoreProvider({ children }) {
         if (existing) {
           return prev.map((i) =>
             i.variantKey === variantKey
-              ? { ...i, quantity: Math.min(i.quantity + quantity, product.stock || 99) }
+              ? {
+                  ...i,
+                  variantId: resolvedVariantId || i.variantId || null,
+                  quantity: Math.min(i.quantity + quantity, product.stock || 99),
+                }
               : i
           );
         }
@@ -513,6 +637,7 @@ export function StoreProvider({ children }) {
           ...prev,
           {
             variantKey,
+            variantId: resolvedVariantId,
             id: product.id,
             slug: product.slug,
             name: product.name,
@@ -522,7 +647,7 @@ export function StoreProvider({ children }) {
             image: product.image,
             price: product.price,
             originalPrice: product.originalPrice,
-            resellerPrice: product.resellerPrice,
+            ...(product.resellerPrice !== undefined ? { resellerPrice: product.resellerPrice } : {}),
             stock: product.stock,
             color: selectedColor,
             storage: selectedStorage,
@@ -538,6 +663,19 @@ export function StoreProvider({ children }) {
             color: selectedColor,
             storage: selectedStorage,
             quantity,
+            ...(resolvedVariantId ? { variantId: resolvedVariantId } : {}),
+          })
+          .then((res) => {
+            const serverVariantId = res?.item?.variantId || null;
+            if (serverVariantId) {
+              setCart((prev) =>
+                prev.map((i) =>
+                  i.variantKey === variantKey && i.variantId !== serverVariantId
+                    ? { ...i, variantId: serverVariantId }
+                    : i
+                )
+              );
+            }
           })
           .catch((err) => {
             console.warn('[TechVault Cart] Failed to sync item to database:', err?.message || err);
@@ -869,11 +1007,14 @@ export function StoreProvider({ children }) {
       try {
         const res = await apiClient.post('/api/profile/media', { kind, dataUrl });
         if (res?.ok && res.url) {
-          const patch = kind === 'cover' ? { coverUrl: res.url } : { avatarUrl: res.url };
+          const patch =
+            kind === 'cover'
+              ? { coverUrl: res.url, ...(res.storagePath ? { coverPath: res.storagePath } : {}) }
+              : { avatarUrl: res.url, ...(res.storagePath ? { avatarPath: res.storagePath } : {}) };
           const next = authService.updateProfile(current, patch);
           setUser(next);
           showToast(kind === 'cover' ? 'Cover photo updated' : 'Profile photo updated', 'success');
-          return { ok: true, url: res.url };
+          return { ok: true, url: res.url, storagePath: res.storagePath || '' };
         }
         return { ok: false, error: res?.error || 'Upload failed.' };
       } catch (err) {
@@ -884,7 +1025,7 @@ export function StoreProvider({ children }) {
     }
 
     const message =
-      'Cloud storage backend is not ready yet. Run migration 007_profile_media_and_isolation.sql in Supabase SQL Editor.';
+      'Cloud storage backend is not ready yet. Run migration 014_phase_a_core_fixes.sql in Supabase SQL Editor.';
     showToast(message, 'error');
     return { ok: false, error: message };
   }, [user, backendReady, showToast]);
@@ -897,7 +1038,10 @@ export function StoreProvider({ children }) {
       try {
         const res = await apiClient.delete(`/api/profile/media/${kind}`);
         if (res?.ok) {
-          const patch = kind === 'cover' ? { coverUrl: '' } : { avatarUrl: '' };
+          const patch =
+            kind === 'cover'
+              ? { coverUrl: '', coverPath: '' }
+              : { avatarUrl: '', avatarPath: '' };
           const next = authService.updateProfile(current, patch);
           setUser(next);
           showToast(kind === 'cover' ? 'Cover photo removed' : 'Profile photo removed', 'info');
@@ -911,7 +1055,10 @@ export function StoreProvider({ children }) {
       }
     }
 
-    const patch = kind === 'cover' ? { coverUrl: '' } : { avatarUrl: '' };
+    const patch =
+      kind === 'cover'
+        ? { coverUrl: '', coverPath: '' }
+        : { avatarUrl: '', avatarPath: '' };
     const next = authService.updateProfile(current, patch);
     setUser(next);
     showToast(kind === 'cover' ? 'Cover photo removed' : 'Profile photo removed', 'info');
@@ -960,11 +1107,23 @@ export function StoreProvider({ children }) {
   const placeCustomerOrder = useCallback(
     async (payload) => {
       if (backendReady) {
+        if (!user?.id || user?.authProvider !== 'supabase') {
+          const msg = 'Please sign in to place an order.';
+          showToast(msg, 'info');
+          throw new Error(msg);
+        }
+        const idempotencyKey = String(payload?.idempotencyKey || '').trim();
+        if (!idempotencyKey || idempotencyKey.length < 8 || idempotencyKey.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(idempotencyKey)) {
+          const msg = 'Missing checkout idempotency key. Please refresh and try again.';
+          showToast(msg, 'info');
+          throw new Error(msg);
+        }
         try {
           let verifiedItems = (payload.items || []).map((item) => ({
             productId: item.productId,
             quantity: item.quantity,
             variant: item.variant || 'Standard',
+            ...(item.variantId ? { variantId: item.variantId } : {}),
           }));
 
           // Refresh and validate cart items against the live Supabase catalog before checkout
@@ -1014,6 +1173,7 @@ export function StoreProvider({ children }) {
                 productId: dbProduct.id,
                 quantity: item.quantity,
                 variant: item.variant || 'Standard',
+                ...(item.variantId ? { variantId: item.variantId } : {}),
               };
             });
           }
@@ -1026,13 +1186,20 @@ export function StoreProvider({ children }) {
             deliveryMethod: payload.deliveryMethod,
             paymentMethod: payload.paymentMethod,
             couponCode: payload.couponCode || '',
+            idempotencyKey,
             items: verifiedItems,
           });
           if (res?.ok && res.order) {
+            const isReplay = Boolean(res.idempotentReplay || res.order.idempotent_replay);
             const serverOrder = {
-              ...payload,
               id: res.order.order_number,
               dbId: res.order.id,
+              customerName: res.order.customer_name || payload.customerName,
+              email: res.order.customer_email || payload.email || '',
+              phone: res.order.customer_phone || payload.phone,
+              address: res.order.shipping_address || payload.address,
+              deliveryMethod: res.order.delivery_method || payload.deliveryMethod,
+              paymentMethod: res.order.payment_method || payload.paymentMethod,
               trackingNumber: res.order.tracking_number,
               courierProvider: res.order.courier_provider,
               status: res.order.order_status,
@@ -1041,15 +1208,26 @@ export function StoreProvider({ children }) {
               discount: Number(res.order.discount_amount),
               deliveryFee: Number(res.order.delivery_fee),
               total: Number(res.order.total_amount),
+              items: verifiedItems,
               date: new Date().toISOString().slice(0, 10),
               type: 'customer',
+              idempotentReplay: isReplay,
             };
-            setOrders((prev) => orderService.saveOrders([serverOrder, ...prev]));
+            setOrders((prev) => {
+              const exists = prev.some((o) => o.dbId === serverOrder.dbId || o.id === serverOrder.id);
+              const next = exists
+                ? prev.map((o) => (o.dbId === serverOrder.dbId || o.id === serverOrder.id ? { ...o, ...serverOrder } : o))
+                : [serverOrder, ...prev];
+              return orderService.saveOrders(next);
+            });
             clearCart();
-            pushNotification(`New order ${serverOrder.id}`, `${serverOrder.customerName} placed an order worth ৳${Number(serverOrder.total || 0).toLocaleString('en-IN')}.`, 'order');
-            showToast(`Order ${serverOrder.id} placed`, 'success');
+            if (!isReplay) {
+              pushNotification(`New order ${serverOrder.id}`, `${serverOrder.customerName} placed an order worth ৳${Number(serverOrder.total || 0).toLocaleString('en-IN')}.`, 'order');
+              showToast(`Order ${serverOrder.id} placed`, 'success');
+            }
             return serverOrder;
           }
+          throw new Error(res?.error || 'Unable to place order.');
         } catch (err) {
           showToast(err.message || 'Unable to place order. Please verify stock and try again.', 'info');
           throw err;
@@ -1255,7 +1433,7 @@ export function StoreProvider({ children }) {
   }, []);
 
   const submitResellerOrder = useCallback(
-    async ({ customerName, phone, address, paymentMethod }) => {
+    async ({ customerName, phone, address, paymentMethod, idempotencyKey }) => {
       if (resellerDraft.length === 0) return null;
       const visibleSet = new Set(products.map((p) => p.id));
       const allowedItems = resellerDraft.filter((i) => visibleSet.has(i.id));
@@ -1269,6 +1447,12 @@ export function StoreProvider({ children }) {
       }
 
       if (backendReady) {
+        const cleanKey = String(idempotencyKey || '').trim();
+        if (!cleanKey || cleanKey.length < 8 || cleanKey.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(cleanKey)) {
+          const msg = 'Missing order idempotency key. Please try again.';
+          showToast(msg, 'info');
+          throw new Error(msg);
+        }
         try {
           const res = await apiClient.post('/api/reseller/orders', {
             customerName,
@@ -1276,10 +1460,12 @@ export function StoreProvider({ children }) {
             address,
             paymentMethod: paymentMethod || 'Cash on Delivery',
             deliveryMethod: 'Nationwide Insured Courier',
+            idempotencyKey: cleanKey,
             items: allowedItems.map((item) => ({
               productId: item.id,
               quantity: Number(item.quantity || 1),
               variant: item.variant || item.storage?.[0] || 'Standard',
+              ...(item.variantId ? { variantId: item.variantId } : {}),
               sellingPrice: Number(item.sellingPrice ?? item.price ?? 0),
             })),
           });
@@ -1287,10 +1473,13 @@ export function StoreProvider({ children }) {
             throw new Error(res?.error || 'Unable to place reseller order.');
           }
 
+          const isReplay = Boolean(res.idempotentReplay || res.order.idempotent_replay);
           await refreshOrders().catch(() => {});
           setResellerDraft([]);
           const orderNum = res.order.order_number || res.order.id;
-          showToast(`Reseller order ${orderNum} placed`, 'success');
+          if (!isReplay) {
+            showToast(`Reseller order ${orderNum} placed`, 'success');
+          }
           return {
             id: orderNum,
             dbId: res.order.id,
@@ -1299,6 +1488,7 @@ export function StoreProvider({ children }) {
             paymentStatus: res.order.payment_status,
             total: Number(res.order.total_amount || 0),
             type: 'reseller',
+            idempotentReplay: isReplay,
           };
         } catch (err) {
           showToast(err?.message || 'Unable to place reseller order.', 'info');
@@ -1483,48 +1673,214 @@ export function StoreProvider({ children }) {
     [ensureAdminPermission, showToast]
   );
 
-  // Category Visibility & Management
+  // Category Visibility & Management (Supabase-backed when backendReady)
   const toggleCategoryActive = useCallback(
-    (slug, nextActive) => {
+    async (slug, nextActive) => {
       if (!ensureAdminPermission()) return;
+      const desired = Boolean(nextActive);
+      if (backendReady) {
+        const prevSnapshot = categoriesRef.current;
+        setCategories((prev) =>
+          visibilityService.sortByOrder(
+            prev.map((c) => (c.slug === slug ? { ...c, isActive: desired } : c))
+          )
+        );
+        try {
+          const res = await apiClient.patch(`/api/admin/categories/${encodeURIComponent(slug)}`, {
+            isActive: desired,
+          });
+          if (!res?.ok || !res.category) {
+            throw new Error(res?.error || 'Failed to save category visibility.');
+          }
+          const updated = applyCategoryAssetFallback(res.category);
+          setCategories((prev) => {
+            const next = visibilityService.sortByOrder(
+              prev.map((c) => (c.slug === slug ? { ...c, ...updated } : c))
+            );
+            visibilityService.saveCategories(next);
+            return next;
+          });
+          showToast(
+            desired ? 'Category enabled across website' : 'Category disabled & hidden across website',
+            desired ? 'success' : 'info'
+          );
+        } catch (err) {
+          setCategories(prevSnapshot);
+          showToast(err?.message || 'Failed to save category visibility to database.', 'info');
+        }
+        return;
+      }
       setCategories((prev) => {
-        const next = prev.map((c) => (c.slug === slug ? { ...c, isActive: Boolean(nextActive) } : c));
+        const next = prev.map((c) => (c.slug === slug ? { ...c, isActive: desired } : c));
         return visibilityService.saveCategories(next);
       });
       showToast(
-        nextActive ? 'Category enabled across website' : 'Category disabled & hidden across website',
-        nextActive ? 'success' : 'info'
+        desired ? 'Category enabled across website' : 'Category disabled & hidden across website',
+        desired ? 'success' : 'info'
       );
     },
-    [ensureAdminPermission, showToast]
+    [backendReady, ensureAdminPermission, showToast]
   );
 
   const bulkSetCategoriesActive = useCallback(
-    (slugs, nextActive) => {
+    async (slugs, nextActive) => {
       if (!ensureAdminPermission() || !slugs?.length) return;
+      const desired = Boolean(nextActive);
+      if (backendReady) {
+        const prevSnapshot = categoriesRef.current;
+        const set = new Set(slugs);
+        setCategories((prev) =>
+          visibilityService.sortByOrder(
+            prev.map((c) => (set.has(c.slug) ? { ...c, isActive: desired } : c))
+          )
+        );
+        try {
+          const results = await Promise.allSettled(
+            slugs.map((slug) =>
+              apiClient.patch(`/api/admin/categories/${encodeURIComponent(slug)}`, {
+                isActive: desired,
+              })
+            )
+          );
+          const updatedMap = new Map();
+          let failedCount = 0;
+          results.forEach((result) => {
+            if (result.status === 'fulfilled' && result.value?.ok && result.value.category) {
+              const cat = applyCategoryAssetFallback(result.value.category);
+              updatedMap.set(cat.slug, cat);
+            } else {
+              failedCount += 1;
+            }
+          });
+          if (updatedMap.size === 0) {
+            setCategories(prevSnapshot);
+            showToast('Failed to update selected categories in database.', 'info');
+            return;
+          }
+          setCategories((prev) => {
+            const next = visibilityService.sortByOrder(
+              prev.map((c) => (updatedMap.has(c.slug) ? { ...c, ...updatedMap.get(c.slug) } : c))
+            );
+            visibilityService.saveCategories(next);
+            return next;
+          });
+          showToast(
+            failedCount > 0
+              ? `Updated ${updatedMap.size} category(ies); ${failedCount} failed to save.`
+              : `${updatedMap.size} categor${updatedMap.size === 1 ? 'y' : 'ies'} ${desired ? 'enabled' : 'disabled'}`,
+            failedCount > 0 ? 'info' : desired ? 'success' : 'info'
+          );
+        } catch (err) {
+          setCategories(prevSnapshot);
+          showToast(err?.message || 'Failed to update categories in database.', 'info');
+        }
+        return;
+      }
       const set = new Set(slugs);
       setCategories((prev) => {
-        const next = prev.map((c) => (set.has(c.slug) ? { ...c, isActive: Boolean(nextActive) } : c));
+        const next = prev.map((c) => (set.has(c.slug) ? { ...c, isActive: desired } : c));
         return visibilityService.saveCategories(next);
       });
       showToast(
-        `${slugs.length} categor${slugs.length === 1 ? 'y' : 'ies'} ${nextActive ? 'enabled' : 'disabled'}`,
-        nextActive ? 'success' : 'info'
+        `${slugs.length} categor${slugs.length === 1 ? 'y' : 'ies'} ${desired ? 'enabled' : 'disabled'}`,
+        desired ? 'success' : 'info'
       );
     },
-    [ensureAdminPermission, showToast]
+    [backendReady, ensureAdminPermission, showToast]
   );
 
   const updateCategory = useCallback(
-    (slug, patch) => {
+    async (slug, patch) => {
       if (!ensureAdminPermission()) return;
+      if (backendReady) {
+        const prevSnapshot = categoriesRef.current;
+        setCategories((prev) =>
+          visibilityService.sortByOrder(prev.map((c) => (c.slug === slug ? { ...c, ...patch } : c)))
+        );
+        try {
+          const payload = {};
+          if (patch.name !== undefined) payload.name = patch.name;
+          if (patch.description !== undefined) payload.description = patch.description;
+          if (patch.icon !== undefined) payload.icon = patch.icon;
+          if (patch.bannerTitle !== undefined) payload.bannerTitle = patch.bannerTitle;
+          if (patch.bannerSubtitle !== undefined) payload.bannerSubtitle = patch.bannerSubtitle;
+          if (patch.isActive !== undefined) payload.isActive = Boolean(patch.isActive);
+          if (patch.displayOrder !== undefined) payload.displayOrder = Number(patch.displayOrder);
+          const res = await apiClient.patch(`/api/admin/categories/${encodeURIComponent(slug)}`, payload);
+          if (!res?.ok || !res.category) {
+            throw new Error(res?.error || 'Failed to update category.');
+          }
+          const updated = applyCategoryAssetFallback(res.category);
+          setCategories((prev) => {
+            const next = visibilityService.sortByOrder(
+              prev.map((c) => (c.slug === slug ? { ...c, ...updated } : c))
+            );
+            visibilityService.saveCategories(next);
+            return next;
+          });
+          showToast('Category updated', 'success');
+        } catch (err) {
+          setCategories(prevSnapshot);
+          showToast(err?.message || 'Failed to save category changes to database.', 'info');
+        }
+        return;
+      }
       setCategories((prev) => {
         const next = prev.map((c) => (c.slug === slug ? { ...c, ...patch } : c));
         return visibilityService.saveCategories(next);
       });
       showToast('Category updated', 'success');
     },
-    [ensureAdminPermission, showToast]
+    [backendReady, ensureAdminPermission, showToast]
+  );
+
+  const reorderCategory = useCallback(
+    async (slug, direction) => {
+      if (!ensureAdminPermission()) return;
+      const prevSnapshot = categoriesRef.current;
+      const sorted = visibilityService.sortByOrder(prevSnapshot);
+      const idx = sorted.findIndex((c) => c.slug === slug);
+      if (idx === -1) return;
+      const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (swapIdx < 0 || swapIdx >= sorted.length) return;
+      const copy = [...sorted];
+      [copy[idx], copy[swapIdx]] = [copy[swapIdx], copy[idx]];
+      const reindexed = copy.map((cat, i) => ({ ...cat, displayOrder: i + 1 }));
+      const changed = reindexed.filter((cat, i) => sorted[i]?.slug !== cat.slug || sorted[i]?.displayOrder !== cat.displayOrder);
+      setCategories(reindexed);
+      if (!backendReady) {
+        visibilityService.saveCategories(reindexed);
+        return;
+      }
+      try {
+        const results = await Promise.all(
+          changed.map((cat) =>
+            apiClient.patch(`/api/admin/categories/${encodeURIComponent(cat.slug)}`, {
+              displayOrder: cat.displayOrder,
+            })
+          )
+        );
+        const updatedMap = new Map(
+          results
+            .filter((r) => r?.ok && r.category)
+            .map((r) => {
+              const cat = applyCategoryAssetFallback(r.category);
+              return [cat.slug, cat];
+            })
+        );
+        setCategories((prev) => {
+          const next = visibilityService.sortByOrder(
+            prev.map((c) => (updatedMap.has(c.slug) ? { ...c, ...updatedMap.get(c.slug) } : c))
+          );
+          visibilityService.saveCategories(next);
+          return next;
+        });
+      } catch (err) {
+        setCategories(prevSnapshot);
+        showToast(err?.message || 'Failed to save category order to database.', 'info');
+      }
+    },
+    [backendReady, ensureAdminPermission, showToast]
   );
 
   const addCategory = useCallback(
@@ -1573,48 +1929,194 @@ export function StoreProvider({ children }) {
     [ensureAdminPermission, showToast]
   );
 
-  // Brand Visibility & Management
+  // Brand Visibility & Management (Supabase-backed when backendReady)
   const toggleBrandActive = useCallback(
-    (id, nextActive) => {
+    async (id, nextActive) => {
       if (!ensureAdminPermission()) return;
+      const desired = Boolean(nextActive);
+      if (backendReady) {
+        try {
+          const res = await apiClient.patch(`/api/admin/brands/${encodeURIComponent(id)}`, {
+            isActive: desired,
+          });
+          if (!res?.ok || !res.brand) {
+            throw new Error(res?.error || 'Failed to save brand visibility.');
+          }
+          setBrands((prev) => {
+            const next = visibilityService.sortByOrder(
+              prev.map((b) => (b.id === id ? { ...b, ...res.brand } : b))
+            );
+            visibilityService.saveBrands(next);
+            return next;
+          });
+          showToast(
+            desired ? 'Brand enabled across website' : 'Brand disabled & hidden across website',
+            desired ? 'success' : 'info'
+          );
+        } catch (err) {
+          showToast(err?.message || 'Failed to save brand visibility to database.', 'error');
+        }
+        return;
+      }
       setBrands((prev) => {
-        const next = prev.map((b) => (b.id === id ? { ...b, isActive: Boolean(nextActive) } : b));
+        const next = prev.map((b) => (b.id === id ? { ...b, isActive: desired } : b));
         return visibilityService.saveBrands(next);
       });
       showToast(
-        nextActive ? 'Brand enabled across website' : 'Brand disabled & hidden across website',
-        nextActive ? 'success' : 'info'
+        desired ? 'Brand enabled across website' : 'Brand disabled & hidden across website',
+        desired ? 'success' : 'info'
       );
     },
-    [ensureAdminPermission, showToast]
+    [backendReady, ensureAdminPermission, showToast]
   );
 
   const bulkSetBrandsActive = useCallback(
-    (ids, nextActive) => {
+    async (ids, nextActive) => {
       if (!ensureAdminPermission() || !ids?.length) return;
+      const desired = Boolean(nextActive);
+      if (backendReady) {
+        try {
+          const results = await Promise.allSettled(
+            ids.map((id) =>
+              apiClient.patch(`/api/admin/brands/${encodeURIComponent(id)}`, {
+                isActive: desired,
+              })
+            )
+          );
+          const updatedMap = new Map();
+          let failedCount = 0;
+          let firstErrorMessage = '';
+          results.forEach((result) => {
+            if (result.status === 'fulfilled' && result.value?.ok && result.value.brand) {
+              updatedMap.set(result.value.brand.id, result.value.brand);
+            } else {
+              failedCount += 1;
+              if (!firstErrorMessage) {
+                firstErrorMessage =
+                  result.status === 'rejected'
+                    ? result.reason?.message || ''
+                    : result.value?.error || '';
+              }
+            }
+          });
+          if (updatedMap.size === 0) {
+            showToast(
+              firstErrorMessage || 'Failed to update selected brands in database.',
+              'error'
+            );
+            return;
+          }
+          setBrands((prev) => {
+            const next = visibilityService.sortByOrder(
+              prev.map((b) => (updatedMap.has(b.id) ? { ...b, ...updatedMap.get(b.id) } : b))
+            );
+            visibilityService.saveBrands(next);
+            return next;
+          });
+          showToast(
+            failedCount > 0
+              ? `Updated ${updatedMap.size} brand(s); ${failedCount} failed${firstErrorMessage ? `: ${firstErrorMessage}` : '.'}`
+              : `${updatedMap.size} brand(s) ${desired ? 'enabled' : 'disabled'}`,
+            failedCount > 0 ? 'error' : desired ? 'success' : 'info'
+          );
+        } catch (err) {
+          showToast(err?.message || 'Failed to update brands in database.', 'error');
+        }
+        return;
+      }
       const set = new Set(ids);
       setBrands((prev) => {
-        const next = prev.map((b) => (set.has(b.id) ? { ...b, isActive: Boolean(nextActive) } : b));
+        const next = prev.map((b) => (set.has(b.id) ? { ...b, isActive: desired } : b));
         return visibilityService.saveBrands(next);
       });
       showToast(
-        `${ids.length} brand(s) ${nextActive ? 'enabled' : 'disabled'}`,
-        nextActive ? 'success' : 'info'
+        `${ids.length} brand(s) ${desired ? 'enabled' : 'disabled'}`,
+        desired ? 'success' : 'info'
       );
     },
-    [ensureAdminPermission, showToast]
+    [backendReady, ensureAdminPermission, showToast]
   );
 
   const updateBrand = useCallback(
-    (id, patch) => {
+    async (id, patch) => {
       if (!ensureAdminPermission()) return;
+      if (backendReady) {
+        try {
+          const payload = {};
+          if (patch.name !== undefined) payload.name = patch.name;
+          if (patch.origin !== undefined) payload.origin = patch.origin;
+          if (patch.tagline !== undefined) payload.tagline = patch.tagline;
+          if (patch.logoUrl !== undefined) payload.logoUrl = patch.logoUrl;
+          if (patch.isActive !== undefined) payload.isActive = Boolean(patch.isActive);
+          if (patch.displayOrder !== undefined) payload.displayOrder = Number(patch.displayOrder);
+          const res = await apiClient.patch(`/api/admin/brands/${encodeURIComponent(id)}`, payload);
+          if (!res?.ok || !res.brand) {
+            throw new Error(res?.error || 'Failed to update brand.');
+          }
+          setBrands((prev) => {
+            const next = visibilityService.sortByOrder(
+              prev.map((b) => (b.id === id ? { ...b, ...res.brand } : b))
+            );
+            visibilityService.saveBrands(next);
+            return next;
+          });
+          showToast('Brand updated', 'success');
+        } catch (err) {
+          showToast(err?.message || 'Failed to save brand changes to database.', 'error');
+        }
+        return;
+      }
       setBrands((prev) => {
         const next = prev.map((b) => (b.id === id ? { ...b, ...patch } : b));
         return visibilityService.saveBrands(next);
       });
       showToast('Brand updated', 'success');
     },
-    [ensureAdminPermission, showToast]
+    [backendReady, ensureAdminPermission, showToast]
+  );
+
+  const reorderBrand = useCallback(
+    async (id, direction) => {
+      if (!ensureAdminPermission()) return;
+      const sorted = visibilityService.sortByOrder(brandsRef.current);
+      const idx = sorted.findIndex((b) => b.id === id);
+      if (idx === -1) return;
+      const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (swapIdx < 0 || swapIdx >= sorted.length) return;
+      const copy = [...sorted];
+      [copy[idx], copy[swapIdx]] = [copy[swapIdx], copy[idx]];
+      const reindexed = copy.map((brand, i) => ({ ...brand, displayOrder: i + 1 }));
+      const changed = reindexed.filter((brand, i) => sorted[i]?.id !== brand.id || sorted[i]?.displayOrder !== brand.displayOrder);
+      if (!backendReady) {
+        setBrands(reindexed);
+        visibilityService.saveBrands(reindexed);
+        return;
+      }
+      try {
+        const results = await Promise.all(
+          changed.map((brand) =>
+            apiClient.patch(`/api/admin/brands/${encodeURIComponent(brand.id)}`, {
+              displayOrder: brand.displayOrder,
+            })
+          )
+        );
+        const updatedMap = new Map(
+          results
+            .filter((r) => r?.ok && r.brand)
+            .map((r) => [r.brand.id, r.brand])
+        );
+        setBrands((prev) => {
+          const next = visibilityService.sortByOrder(
+            prev.map((b) => (updatedMap.has(b.id) ? { ...b, ...updatedMap.get(b.id) } : b))
+          );
+          visibilityService.saveBrands(next);
+          return next;
+        });
+      } catch (err) {
+        showToast(err?.message || 'Failed to save brand order to database.', 'error');
+      }
+    },
+    [backendReady, ensureAdminPermission, showToast]
   );
 
   const addBrand = useCallback(
@@ -1652,61 +2154,162 @@ export function StoreProvider({ children }) {
     [ensureAdminPermission, showToast]
   );
 
-  // Homepage Section Management
-  const toggleSectionActive = useCallback(
-    (id, nextActive) => {
-      if (!ensureAdminPermission()) return;
-      setHomepageSections((prev) => {
-        const next = prev.map((s) => (s.id === id ? { ...s, isActive: Boolean(nextActive) } : s));
-        return visibilityService.saveSections(next);
-      });
-      showToast(
-        nextActive ? 'Homepage section enabled' : 'Homepage section hidden',
-        nextActive ? 'success' : 'info'
-      );
+  // Homepage Section Management (persisted to Supabase site_settings.homepage_sections)
+  const persistHomepageSections = useCallback(
+    async (nextSections, prevSnapshot, successMsg) => {
+      const normalized = visibilityService.mergeHomepageSections(nextSections);
+      setHomepageSections(normalized);
+      if (!backendReady) {
+        visibilityService.saveSections(normalized);
+        if (successMsg) showToast(successMsg.text, successMsg.tone || 'success');
+        return true;
+      }
+      try {
+        const payload = visibilityService.toPersistedHomepageSections(normalized);
+        const res = await apiClient.put('/api/admin/settings/homepage_sections', {
+          value: payload,
+          isPublic: true,
+        });
+        if (!res?.ok || !res.setting) {
+          throw new Error(res?.error || 'Failed to save homepage sections.');
+        }
+        const saved = visibilityService.mergeHomepageSections(res.setting.value);
+        setHomepageSections(saved);
+        visibilityService.saveSections(saved);
+        if (successMsg) showToast(successMsg.text, successMsg.tone || 'success');
+        return true;
+      } catch (err) {
+        setHomepageSections(prevSnapshot);
+        showToast(err?.message || 'Failed to save homepage section settings to database.', 'info');
+        return false;
+      }
     },
-    [ensureAdminPermission, showToast]
+    [backendReady, showToast]
+  );
+
+  const toggleSectionActive = useCallback(
+    async (id, nextActive) => {
+      if (!ensureAdminPermission()) return;
+      const desired = Boolean(nextActive);
+      const prevSnapshot = homepageSectionsRef.current;
+      const next = prevSnapshot.map((s) => (s.id === id ? { ...s, isActive: desired } : s));
+      await persistHomepageSections(next, prevSnapshot, {
+        text: desired ? 'Homepage section enabled' : 'Homepage section hidden',
+        tone: desired ? 'success' : 'info',
+      });
+    },
+    [ensureAdminPermission, persistHomepageSections]
   );
 
   const updateSection = useCallback(
-    (id, patch) => {
+    async (id, patch) => {
       if (!ensureAdminPermission()) return;
-      setHomepageSections((prev) => {
-        const next = prev.map((s) => (s.id === id ? { ...s, ...patch } : s));
-        return visibilityService.saveSections(next);
+      const prevSnapshot = homepageSectionsRef.current;
+      const next = prevSnapshot.map((s) => (s.id === id ? { ...s, ...patch } : s));
+      await persistHomepageSections(next, prevSnapshot, {
+        text: 'Homepage section updated',
+        tone: 'success',
       });
-      showToast('Homepage section updated', 'success');
     },
-    [ensureAdminPermission, showToast]
+    [ensureAdminPermission, persistHomepageSections]
   );
 
   const reorderSection = useCallback(
-    (id, direction) => {
+    async (id, direction) => {
       if (!ensureAdminPermission()) return;
-      setHomepageSections((prev) => {
-        const sorted = [...prev].sort((a, b) => a.displayOrder - b.displayOrder);
-        const idx = sorted.findIndex((s) => s.id === id);
-        if (idx === -1) return prev;
-        const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
-        if (swapIdx < 0 || swapIdx >= sorted.length) return prev;
-        const copy = [...sorted];
-        [copy[idx], copy[swapIdx]] = [copy[swapIdx], copy[idx]];
-        const reindexed = copy.map((sec, i) => ({ ...sec, displayOrder: i + 1 }));
-        return visibilityService.saveSections(reindexed);
-      });
+      const prevSnapshot = homepageSectionsRef.current;
+      const sorted = [...prevSnapshot].sort((a, b) => a.displayOrder - b.displayOrder);
+      const idx = sorted.findIndex((s) => s.id === id);
+      if (idx === -1) return;
+      const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (swapIdx < 0 || swapIdx >= sorted.length) return;
+      const copy = [...sorted];
+      [copy[idx], copy[swapIdx]] = [copy[swapIdx], copy[idx]];
+      const reindexed = copy.map((sec, i) => ({ ...sec, displayOrder: i + 1 }));
+      await persistHomepageSections(reindexed, prevSnapshot);
     },
-    [ensureAdminPermission]
+    [ensureAdminPermission, persistHomepageSections]
   );
 
-  const resetVisibilityDefaults = useCallback(() => {
+  const resetVisibilityDefaults = useCallback(async () => {
     if (!ensureAdminPermission()) return;
-    const defaults = visibilityService.resetDefaults();
-    setCategories(defaults.categories);
-    setBrands(defaults.brands);
-    setHomepageSections(defaults.sections);
-    setAllProducts((prev) => productService.saveProducts(prev.map((p) => ({ ...p, isActive: true }))));
-    showToast('All visibility settings restored to defaults', 'success');
-  }, [ensureAdminPermission, showToast]);
+    if (!backendReady) {
+      const defaults = visibilityService.resetDefaults();
+      setCategories(defaults.categories);
+      setBrands(defaults.brands);
+      setHomepageSections(defaults.sections);
+      setAllProducts((prev) => productService.saveProducts(prev.map((p) => ({ ...p, isActive: true }))));
+      showToast('All visibility settings restored to defaults', 'success');
+      return;
+    }
+
+    const prevCats = categoriesRef.current;
+    const prevBrands = brandsRef.current;
+    const prevSecs = homepageSectionsRef.current;
+    const defaultSections = visibilityService.mergeHomepageSections(undefined);
+    const resetCats = prevCats.map((c, idx) => ({ ...c, isActive: true, displayOrder: idx + 1 }));
+    const resetBrands = prevBrands.map((b, idx) => ({ ...b, isActive: true, displayOrder: idx + 1 }));
+
+    const secOk = await persistHomepageSections(defaultSections, prevSecs);
+    const [catResults, brandResults] = await Promise.all([
+      Promise.allSettled(
+        resetCats.map((c) =>
+          apiClient.patch(`/api/admin/categories/${encodeURIComponent(c.slug)}`, {
+            isActive: true,
+            displayOrder: c.displayOrder,
+          })
+        )
+      ),
+      Promise.allSettled(
+        resetBrands.map((b) =>
+          apiClient.patch(`/api/admin/brands/${encodeURIComponent(b.id)}`, {
+            isActive: true,
+            displayOrder: b.displayOrder,
+          })
+        )
+      ),
+    ]);
+
+    const updatedCats = new Map();
+    catResults.forEach((r) => {
+      if (r.status === 'fulfilled' && r.value?.ok && r.value.category) {
+        const cat = applyCategoryAssetFallback(r.value.category);
+        updatedCats.set(cat.slug, cat);
+      }
+    });
+    const updatedBrands = new Map();
+    brandResults.forEach((r) => {
+      if (r.status === 'fulfilled' && r.value?.ok && r.value.brand) {
+        updatedBrands.set(r.value.brand.id, r.value.brand);
+      }
+    });
+
+    if (updatedCats.size > 0) {
+      const nextCats = visibilityService.sortByOrder(
+        prevCats.map((c) => (updatedCats.has(c.slug) ? { ...c, ...updatedCats.get(c.slug) } : c))
+      );
+      setCategories(nextCats);
+      visibilityService.saveCategories(nextCats);
+    }
+    if (updatedBrands.size > 0) {
+      const nextBrands = visibilityService.sortByOrder(
+        prevBrands.map((b) => (updatedBrands.has(b.id) ? { ...b, ...updatedBrands.get(b.id) } : b))
+      );
+      setBrands(nextBrands);
+      visibilityService.saveBrands(nextBrands);
+    }
+
+    const failed =
+      (secOk ? 0 : 1) +
+      (resetCats.length - updatedCats.size) +
+      (resetBrands.length - updatedBrands.size);
+    showToast(
+      failed > 0
+        ? `Restored defaults with ${failed} item(s) failing to save.`
+        : 'All visibility settings restored to defaults',
+      failed > 0 ? 'info' : 'success'
+    );
+  }, [backendReady, ensureAdminPermission, persistHomepageSections, showToast]);
 
   const updateResellerStatus = useCallback(
     (id, status) => {
@@ -2031,11 +2634,13 @@ export function StoreProvider({ children }) {
         toggleCategoryActive,
         bulkSetCategoriesActive,
         updateCategory,
+        reorderCategory,
         addCategory,
         deleteCategory,
         toggleBrandActive,
         bulkSetBrandsActive,
         updateBrand,
+        reorderBrand,
         addBrand,
         deleteBrand,
         toggleSectionActive,
